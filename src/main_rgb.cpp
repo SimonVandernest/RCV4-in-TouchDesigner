@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -25,6 +26,37 @@ std::string exeDir() {
     return s == std::string::npos ? std::string(".") : p.substr(0, s);
 }
 struct RgbCfg { int w = 1280, h = 720, fps = 30; };
+
+struct SensorCfg { int w, h; float maxFps; };
+
+// Enumerate CAM_A's advertised sensor configs once, via a throwaway pipeline whose
+// device handle is released (pipeline destroyed) before the real color pipeline builds.
+// Used to clamp a requested fps to what the sensor can actually deliver at a resolution.
+std::vector<SensorCfg> queryCamAConfigs() {
+    std::vector<SensorCfg> out;
+    try {
+        dai::Pipeline probe;
+        auto dev = probe.getDefaultDevice();
+        for (const auto& cf : dev->getConnectedCameraFeatures()) {
+            if (cf.socket != dai::CameraBoardSocket::CAM_A) continue;
+            for (const auto& c : cf.configs)
+                out.push_back({(int)c.width, (int)c.height, c.maxFps});
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "CAM_A config probe failed: " << e.what() << "\n";
+    }
+    return out;
+}
+
+// Clamp fps to the highest maxFps advertised for an exact (w,h) sensor config. If the
+// resolution isn't found (or configs unknown), leave fps untouched.
+int snapFps(const std::vector<SensorCfg>& cfgs, int w, int h, int fps) {
+    float best = -1.f;
+    for (const auto& c : cfgs)
+        if (c.w == w && c.h == h) best = std::max(best, c.maxFps);
+    if (best > 0.f && fps > (int)best) return (int)best;
+    return fps;
+}
 }  // namespace
 
 // RGB server (run NON-SIMULTANEOUSLY with the depth server). CAM_A color is
@@ -38,6 +70,18 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
+    // Diagnostic: print CAM_A's advertised sensor configs and exit. Run with the OAK
+    // free (no server holding the device): rgb_server.exe --probe
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--probe") {
+            auto cfgs = queryCamAConfigs();
+            std::cout << "CAM_A sensor configs (" << cfgs.size() << "):\n";
+            for (const auto& c : cfgs)
+                std::cout << "  " << c.w << "x" << c.h << " maxFps=" << c.maxFps << "\n";
+            return 0;
+        }
+    }
+
     RgbCfg cfg;
     if (argc > 1) cfg.w = std::atoi(argv[1]);
     if (argc > 2) cfg.h = std::atoi(argv[2]);
@@ -47,10 +91,15 @@ int main(int argc, char** argv) {
     if (cfg.w <= 0 || cfg.h <= 0) { cfg.w = 1280; cfg.h = 720; }
     if (cfg.fps <= 0) cfg.fps = 30;
 
+    // What the sensor actually advertises for CAM_A; used to clamp requested fps.
+    const auto camCfgs = queryCamAConfigs();
+    cfg.fps = snapFps(camCfgs, cfg.w, cfg.h, cfg.fps);
+
     std::mutex pipeMtx;
     std::shared_ptr<ColorPipeline> pipe;
 
-    auto buildColor = [&](const RgbCfg& c, std::string& err) -> bool {
+    auto buildColor = [&](RgbCfg c, std::string& err) -> bool {
+        c.fps = snapFps(camCfgs, c.w, c.h, c.fps);  // never ask for more than the sensor gives
         std::lock_guard<std::mutex> lk(pipeMtx);
         if (pipe && pipe->running() && pipe->width() == c.w && pipe->height() == c.h &&
             pipe->fps() == c.fps)
@@ -75,13 +124,16 @@ int main(int argc, char** argv) {
 
     std::string err;
     if (!buildColor(cfg, err)) { std::cerr << "initial color pipeline failed\n"; return 1; }
+    { std::lock_guard<std::mutex> lk(pipeMtx);
+      if (pipe) { cfg.w = pipe->width(); cfg.h = pipe->height(); cfg.fps = pipe->fps(); } }
 
     RtspOutput rtspRgb;
+    std::mutex rtspMtx;  // serialize the main-loop write() against live configure()
     if (!rtspRgb.start(ffmpeg, rgbUrl, cfg.fps)) return 1;
 
     std::mutex cfgMtx;
     ControlServer ctrl;
-    ctrl.setRgb([&](bool /*enabled*/, int w, int h, int fps, std::string& e) -> bool {
+    ctrl.setRgb([&](bool /*enabled*/, int& w, int& h, int& fps, std::string& e) -> bool {
         RgbCfg c;
         {
             std::lock_guard<std::mutex> lk(cfgMtx);
@@ -90,7 +142,18 @@ int main(int argc, char** argv) {
             if (fps > 0) cfg.fps = fps;
             c = cfg;
         }
-        return buildColor(c, e);  // res/fps change -> rebuild (single cam, consistent)
+        bool ok = buildColor(c, e);  // res/fps change -> rebuild (single cam, consistent)
+        if (ok) {
+            // Report what the device actually runs (fps may have been snapped down) and
+            // re-target ffmpeg's fixed -r so its timestamps match the new encoder rate.
+            int aw = c.w, ah = c.h, af = c.fps;
+            { std::lock_guard<std::mutex> lk(pipeMtx);
+              if (pipe) { aw = pipe->width(); ah = pipe->height(); af = pipe->fps(); } }
+            { std::lock_guard<std::mutex> lk(rtspMtx); rtspRgb.configure(ffmpeg, rgbUrl, af); }
+            { std::lock_guard<std::mutex> lk(cfgMtx); cfg.w = aw; cfg.h = ah; cfg.fps = af; }
+            w = aw; h = ah; fps = af;
+        }
+        return ok;
     });
     ctrl.setShutdown([&]() { g_run = false; });
     ctrl.start(8080);
@@ -112,7 +175,8 @@ int main(int argc, char** argv) {
         // Release the pipeline ref BEFORE the (possibly blocking) RTSP write.
         p.reset();
         if (!got) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
-        rtspRgb.write(pkt);  // OAK Annex-B H.264 -> ffmpeg -c:v copy -> RTSP
+        { std::lock_guard<std::mutex> lk(rtspMtx);
+          rtspRgb.write(pkt); }  // OAK Annex-B H.264 -> ffmpeg -c:v copy -> RTSP
     }
 
     std::cout << "RGB server shutting down...\n";

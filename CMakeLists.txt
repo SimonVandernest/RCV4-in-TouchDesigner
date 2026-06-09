@@ -20,7 +20,7 @@ endif()
 # xtensor, ...) under <root>/lib/cmake and <root>/share/cmake; put the install
 # root on CMAKE_PREFIX_PATH so find_dependency() inside depthaiConfig resolves them.
 list(PREPEND CMAKE_PREFIX_PATH
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/depthai-core-win64/depthai-core-v3.0.0-win64)
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/depthai-core-win64/depthai-core-v3.6.1-win64)
 find_package(depthai REQUIRED)
 message(STATUS "Found depthai: ${depthai_DIR}")
 

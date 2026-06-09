@@ -13,8 +13,10 @@ public:
     using IlluminationFn =
         std::function<bool(const double* flood, const double* laser, std::string& err)>;
     using BackendFn = std::function<bool(const std::string& mode, std::string& err)>;
+    // width/height/fps are in/out: the callback may snap them to what the sensor
+    // actually supports, and the snapped values are echoed back in the /rgb response.
     using RgbFn =
-        std::function<bool(bool enabled, int width, int height, int fps, std::string& err)>;
+        std::function<bool(bool enabled, int& width, int& height, int& fps, std::string& err)>;
     using ShutdownFn = std::function<void()>;
 
     ControlServer();
