@@ -21,3 +21,6 @@ CMakeSettings.json
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Claude Code harness state
+.claude/

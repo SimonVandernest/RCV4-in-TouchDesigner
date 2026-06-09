@@ -41,7 +41,9 @@ the current server, waits for the device to release, then launches the other).
 3. NVIDIA driver with NVENC (`nvEncodeAPI64.dll` in System32 — already present).
 
 ## Bundled dependencies (already fetched into `third_party/`)
-- `depthai-core-win64/depthai-core-v3.0.0-win64/` — prebuilt depthai C++ (`lib/cmake/depthai`).
+- `depthai-core-win64/depthai-core-v3.6.1-win64/` — prebuilt depthai C++ (`lib/cmake/depthai`).
+  **Must be v3.4.0+**: IMX586 HFR (1280×720@480, 1920×1080@240) — i.e. RGB above 60fps —
+  was added in depthai-core v3.4.0; v3.0.0 silently produces no frames above 60.
 - `opencv_cuda_4.10.0/` — prebuilt OpenCV 4.10 `opencv_world` with CUDA (cudastereo, cudawarping). CUDA 12.5 build; runs on the 12.1 runtime (DLLs are major-versioned).
 - `libdatachannel/` — built from source via `add_subdirectory` (bundles libjuice/usrsctp/libsrtp + nlohmann/json).
 - `nv-codec-headers/` — NVENC API header (runtime DLL is in System32).
@@ -61,7 +63,7 @@ mbedTLS (TLS backend) is vendored: `third_party/mbedtls-3.6.2`, built/installed 
 ```bat
 cd oak-examples\streaming\rtsp-streaming-cpp
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64 ^
-  -Ddepthai_DIR=third_party/depthai-core-win64/depthai-core-v3.0.0-win64/lib/cmake/depthai ^
+  -Ddepthai_DIR=third_party/depthai-core-win64/depthai-core-v3.6.1-win64/lib/cmake/depthai ^
   -DOpenCV_DIR=third_party/opencv_cuda_4.10.0
 cmake --build build --config Release
 ```
@@ -84,10 +86,14 @@ fixes (verbose C API). Build iteratively; see comments in `src/`.
 ## Runtime DLLs (deployment)
 The build copies nothing automatically; these are colocated in `build/Release/`
 beside the exe (or put their dirs on PATH):
-- `opencv_world4100.dll` (CUDA build — our code) + `opencv_world4110.dll`
-  (standard 4.11 — **depthai-core.dll was built against OpenCV 4.11**, so its DLL
-  must be present to load; we never exchange a cv::Mat across the two — see
-  `imgToMat` in depth_pipeline.cpp, which wraps depthai's raw getData()).
+- `opencv_world4100.dll` (CUDA build — our code) + `opencv_world4130.dll`
+  (standard 4.13 — **depthai-core.dll v3.6.1 was built against OpenCV 4.13**, so its DLL
+  must be present to load or the exe fails with `0xC0000135 DLL_NOT_FOUND`; we never
+  exchange a cv::Mat across the two — see `imgToMat` in depth_pipeline.cpp, which wraps
+  depthai's raw getData()). `opencv_world4130.dll` is vendored at
+  `third_party/opencv413-dll/` — extract it from the official OpenCV 4.13.0 Windows
+  release with 7-Zip (`7z e opencv-4.13.0-windows.exe -o<dir> opencv_world4130.dll -r`);
+  do not run the installer. (depthai v3.0.0 used OpenCV 4.11 / `opencv_world4110.dll`.)
 - `depthai-core.dll`, `dynamic_calibration.dll` (depthai bin) + `libusb-1.0.dll`
   (from libusb 1.0.27 VS2022/MS64 — depthai USB transport).
 - `datachannel.dll` (libdatachannel; mbedTLS/libsrtp/libjuice/usrsctp are static in it).
