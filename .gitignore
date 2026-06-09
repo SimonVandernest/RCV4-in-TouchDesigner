@@ -1,0 +1,23 @@
+# Build output
+build/
+out/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Vendored / downloaded third-party dependencies (see BUILD.md to fetch)
+third_party/
+
+# IDE / editor
+.vs/
+.vscode/
+*.user
+CMakeSettings.json
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
