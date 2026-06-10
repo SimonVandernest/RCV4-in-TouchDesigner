@@ -71,7 +71,11 @@ int main(int argc, char** argv) {
             pipe->extended() == g_extended.load()) return true;
         pipe.reset();  // device runs one pipeline at a time; release the old first
         std::this_thread::sleep_for(std::chrono::milliseconds(800));  // let the OAK close
-        for (int attempt = 0; attempt < 15; ++attempt) {
+        // Time-based retry window: the PoE OAK can take 30-60s to actually release
+        // after a close ("No available devices ... in use" until then), so a fixed
+        // small attempt count gave up too early and left the server pipeless.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+        for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
             try {
                 auto p = std::make_shared<DepthPipeline>();
                 p->start(b, g_extended.load());
@@ -127,7 +131,10 @@ int main(int argc, char** argv) {
             p->setSgbmExtended(enabled);
             return true;
         }
-        return buildPipe(b, e);  // stereo: range is build-time -> rebuild
+        // Stereo: swap via the runtime StereoDepthConfig (live, no device reopen --
+        // a rebuild costs a 30-60s PoE device reopen and used to break the stream).
+        if (p && p->setStereoExtended(enabled)) return true;
+        return buildPipe(b, e);  // fallback (e.g. no pipeline yet)
     });
     ctrl.setShutdown([&]() { g_run = false; });
     ctrl.start(8080);

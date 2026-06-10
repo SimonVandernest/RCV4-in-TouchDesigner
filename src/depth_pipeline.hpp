@@ -34,11 +34,16 @@ public:
         maxDispFrac_ = frac;
     }
 
-    // Extended disparity range. stereo path is build-time (setExtendedDisparity,
-    // needs a rebuild). sgbm path is host-side, so this live setter just flags a
-    // StereoSGM swap (128 <-> 256) that nextFrameNV12 applies on the render thread
-    // -- no device reopen / pipeline rebuild.
+    // Extended disparity range. sgbm path is host-side, so this live setter just
+    // flags a StereoSGM swap (128 <-> 256) that nextFrameNV12 applies on the render
+    // thread -- no device reopen / pipeline rebuild.
     void setSgbmExtended(bool e) { sgbmExtended_ = e; }
+
+    // Stereo extended-range swap (95 <-> 190) at RUNTIME via the StereoDepth node's
+    // inputConfig queue -- no device reopen / pipeline rebuild (a rebuild costs a
+    // 30-60s device reopen on the PoE OAK and used to break the stream). Returns
+    // false if not running the stereo backend (caller falls back to a rebuild).
+    bool setStereoExtended(bool e);
 
     // Blocks (1s timeout) for the next disparity frame and fills nv12Out
     // (CV_8U, rows = H*3/2). Returns false on timeout/error.
@@ -48,9 +53,11 @@ public:
     int width()  const { return width_; }
     int height() const { return height_; }
     const std::string& backend() const { return backend_; }
-    // Current EFFECTIVE extended state: sgbm reflects the live SGM swap, stereo the
-    // build-time flag. Used by main's buildPipe to decide if a rebuild is needed.
-    bool extended() const { return (backend_ == "sgbm") ? sgbmExtended_.load() : extended_; }
+    // Current EFFECTIVE extended state: both backends reflect their live swap
+    // state. Used by main's buildPipe to decide if a rebuild is needed.
+    bool extended() const {
+        return (backend_ == "sgbm") ? sgbmExtended_.load() : stereoExtended_.load();
+    }
     bool running() const { return pipeline_ && pipeline_->isRunning(); }
 
 private:
@@ -59,7 +66,6 @@ private:
     void stretchAndPackNV12(const cv::cuda::GpuMat& disp8, cv::cuda::GpuMat& nv12Out);
 
     std::string backend_ = "stereo";
-    bool extended_ = false;  // stereo extended-disparity range this pipeline was built with
     int width_ = 1280, height_ = 800;
     static constexpr int kNumDisparities = 128;     // sgbm standard search range
     static constexpr int kNumDisparitiesExt = 256;  // sgbm extended search range
@@ -78,6 +84,16 @@ private:
     // built with (render thread only) -- nextFrameNV12 recreates sgm_ when they differ.
     std::atomic<bool> sgbmExtended_{false};
     int sgbmBuiltDisp_ = kNumDisparities;
+
+    // Live stereo extended-range control. stereoExtended_ is the desired state (set
+    // by the control thread via setStereoExtended, which also sends the runtime
+    // StereoDepthConfig); the render thread folds it into maxDispRange_ each frame.
+    // stereoRangeStd_/Ext_ are the absolute getMaxDisparity() values for both
+    // states, captured at build time (account for subpixel bits).
+    std::atomic<bool> stereoExtended_{false};
+    double stereoRangeStd_ = 95, stereoRangeExt_ = 190;
+    std::shared_ptr<dai::InputQueue> stereoCfgQueue_;
+    std::shared_ptr<dai::StereoDepthConfig> stereoCfgTemplate_;  // node's initialConfig
 
     std::shared_ptr<dai::Pipeline> pipeline_;
     std::shared_ptr<dai::Device> device_;

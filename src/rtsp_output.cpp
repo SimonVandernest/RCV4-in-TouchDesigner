@@ -36,6 +36,15 @@ void RtspOutput::configure(const std::string& ffmpegExe, const std::string& rtsp
 
 void RtspOutput::write(const std::vector<uint8_t>& annexB) {
     if (annexB.empty()) return;
+    auto now = std::chrono::steady_clock::now();
+    if (pipe_ && lastWrite_.time_since_epoch().count() != 0 &&
+        now - lastWrite_ > std::chrono::seconds(5)) {
+        // Long frame gap: MediaMTX has likely dropped the idle publisher session
+        // while ffmpeg sat blocked on stdin (alive but publishing nothing). Force
+        // a fresh ffmpeg/session; the caller re-keys via consumeRespawned().
+        std::cout << "RtspOutput: stale publisher after frame gap, respawning ffmpeg\n";
+        _pclose(pipe_); pipe_ = nullptr;
+    }
     if (!pipe_ && !spawn()) return;             // respawn after a client left
     size_t n = fwrite(annexB.data(), 1, annexB.size(), pipe_);
     if (n != annexB.size()) {
@@ -43,6 +52,7 @@ void RtspOutput::write(const std::vector<uint8_t>& annexB) {
         _pclose(pipe_); pipe_ = nullptr;
     } else {
         fflush(pipe_);
+        lastWrite_ = now;
     }
 }
 

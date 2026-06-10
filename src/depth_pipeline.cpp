@@ -43,8 +43,8 @@ cv::Mat imgToMat(const std::shared_ptr<dai::ImgFrame>& f) {
 
 bool DepthPipeline::start(const std::string& backend, bool extended) {
     backend_ = (backend == "sgbm") ? "sgbm" : "stereo";
-    extended_ = extended;       // stereo: build-time range
-    sgbmExtended_ = extended;   // sgbm: live range, seeded from the requested state
+    stereoExtended_ = extended;  // stereo: live range (runtime config), seeded
+    sgbmExtended_ = extended;    // sgbm: live range, seeded from the requested state
     maxDispRange_ = kNumDisparities;  // overwritten below per backend
     pipeline_ = std::make_shared<dai::Pipeline>();
 
@@ -70,10 +70,22 @@ bool DepthPipeline::start(const std::string& backend, bool extended) {
         stereo->setLeftRightCheck(true);
         stereo->initialConfig->setExtendedDisparity(extended);  // 95 vs 190 range
         stereo->initialConfig->setMedianFilter(dai::StereoDepthConfig::MedianFilter::KERNEL_7x7);
-        // Absolute max disparity for this config (accounts for extended + subpixel,
-        // which is ON by default => 16-bit output). Used as the fixed normalization
-        // divisor so brightness == disparity regardless of per-frame content.
-        maxDispRange_ = stereo->initialConfig->getMaxDisparity();
+        // Absolute max disparity (accounts for extended + subpixel, which is ON by
+        // default => 16-bit output). Used as the fixed normalization divisor so
+        // brightness == disparity regardless of per-frame content. Capture BOTH
+        // extended states so the runtime toggle can swap the divisor live.
+        {
+            dai::StereoDepthConfig probe(*stereo->initialConfig);
+            probe.setExtendedDisparity(false);
+            stereoRangeStd_ = probe.getMaxDisparity();
+            probe.setExtendedDisparity(true);
+            stereoRangeExt_ = probe.getMaxDisparity();
+        }
+        maxDispRange_ = extended ? stereoRangeExt_ : stereoRangeStd_;
+        stereoCfgTemplate_ = stereo->initialConfig;
+        // Runtime config channel: lets setStereoExtended() flip the range without
+        // a pipeline rebuild (device reopen). Must be created before start().
+        stereoCfgQueue_ = stereo->inputConfig.createInputQueue();
         dispQueue_ = stereo->disparity.createOutputQueue(1, false);
     } else {
         // Host GPU SGBM: pull rectified-on-host grayscale mono pairs.
@@ -115,7 +127,21 @@ void DepthPipeline::stop() {
     dispQueue_.reset();
     leftQueue_.reset();
     rightQueue_.reset();
+    stereoCfgQueue_.reset();
+    stereoCfgTemplate_.reset();
     haveEma_ = false;
+}
+
+bool DepthPipeline::setStereoExtended(bool e) {
+    if (backend_ != "stereo" || !stereoCfgQueue_ || !stereoCfgTemplate_) return false;
+    // Send a full config message (copy of the build-time config with the new
+    // range) down the runtime inputConfig channel; the device applies it between
+    // frames. The render thread swaps the normalization divisor via stereoExtended_.
+    auto cfg = std::make_shared<dai::StereoDepthConfig>(*stereoCfgTemplate_);
+    cfg->setExtendedDisparity(e);
+    stereoCfgQueue_->send(cfg);
+    stereoExtended_ = e;
+    return true;
 }
 
 void DepthPipeline::buildRectifyMaps() {
@@ -152,6 +178,11 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         cv::Mat dm = imgToMat(disp);  // CV_8U or CV_16U disparity
         cv::cuda::GpuMat g;
         g.upload(dm);
+        // Fold the live extended state into the divisor (render thread only writes
+        // maxDispRange_; the device applies the runtime config within a few frames,
+        // so a brief divisor/range mismatch is at most a momentary brightness step).
+        double want = stereoExtended_.load() ? stereoRangeExt_ : stereoRangeStd_;
+        if (want != maxDispRange_) maxDispRange_ = want;
         // Fixed (non-adaptive) normalization: 255 == maxDispRange_ disparity, for
         // both 8-bit and 16-bit-subpixel disparity. Deterministic so the white-point
         // slider and extended toggle behave predictably (no per-frame auto-scaling
