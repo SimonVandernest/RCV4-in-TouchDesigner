@@ -90,6 +90,45 @@ bool ControlServer::start(int port) {
                         "application/json");
     });
 
+    svr.Post("/disparity", [this](const httplib::Request& req, httplib::Response& res) {
+        cors(res);
+        if (!disparityFn_) { res.status = 500; return; }
+        bool autoNorm = true; float frac = 1.0f;
+        try {
+            auto j = json::parse(req.body);
+            if (j.contains("auto")) autoNorm = j["auto"].get<bool>();
+            if (j.contains("max_disparity")) frac = j["max_disparity"].get<float>();
+        } catch (...) {
+            res.status = 400;
+            res.set_content(json({{"ok", false}, {"error", "invalid JSON"}}).dump(), "application/json");
+            return;
+        }
+        std::string err;
+        bool ok = disparityFn_(autoNorm, frac, err);
+        res.status = ok ? 200 : 500;
+        res.set_content(json({{"ok", ok}, {"auto", autoNorm}, {"max_disparity", frac},
+                              {"error", err}}).dump(), "application/json");
+    });
+
+    svr.Post("/extended", [this](const httplib::Request& req, httplib::Response& res) {
+        cors(res);
+        if (!extendedFn_) { res.status = 500; return; }
+        bool enabled = false;
+        try {
+            auto j = json::parse(req.body);
+            if (j.contains("enabled")) enabled = j["enabled"].get<bool>();
+        } catch (...) {
+            res.status = 400;
+            res.set_content(json({{"ok", false}, {"error", "invalid JSON"}}).dump(), "application/json");
+            return;
+        }
+        std::string err;
+        bool ok = extendedFn_(enabled, err);
+        res.status = ok ? 200 : 500;
+        res.set_content(json({{"ok", ok}, {"enabled", enabled}, {"error", err}}).dump(),
+                        "application/json");
+    });
+
     svr.Post("/shutdown", [this](const httplib::Request&, httplib::Response& res) {
         cors(res);
         res.set_content("{\"ok\":true}", "application/json");

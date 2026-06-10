@@ -41,8 +41,11 @@ cv::Mat imgToMat(const std::shared_ptr<dai::ImgFrame>& f) {
 }
 }  // namespace
 
-bool DepthPipeline::start(const std::string& backend) {
+bool DepthPipeline::start(const std::string& backend, bool extended) {
     backend_ = (backend == "sgbm") ? "sgbm" : "stereo";
+    extended_ = extended;       // stereo: build-time range
+    sgbmExtended_ = extended;   // sgbm: live range, seeded from the requested state
+    maxDispRange_ = kNumDisparities;  // overwritten below per backend
     pipeline_ = std::make_shared<dai::Pipeline>();
 
     // Build the mono camera nodes + request outputs BEFORE start(); obtain the
@@ -65,7 +68,12 @@ bool DepthPipeline::start(const std::string& backend) {
         rightOut->link(stereo->right);
         stereo->setRectification(true);
         stereo->setLeftRightCheck(true);
+        stereo->initialConfig->setExtendedDisparity(extended);  // 95 vs 190 range
         stereo->initialConfig->setMedianFilter(dai::StereoDepthConfig::MedianFilter::KERNEL_7x7);
+        // Absolute max disparity for this config (accounts for extended + subpixel,
+        // which is ON by default => 16-bit output). Used as the fixed normalization
+        // divisor so brightness == disparity regardless of per-frame content.
+        maxDispRange_ = stereo->initialConfig->getMaxDisparity();
         dispQueue_ = stereo->disparity.createOutputQueue(1, false);
     } else {
         // Host GPU SGBM: pull rectified-on-host grayscale mono pairs.
@@ -77,7 +85,13 @@ bool DepthPipeline::start(const std::string& backend) {
         rightQueue_ = rightOut->createOutputQueue(1, false);
 
         // Default P1/P2 (10/120) measured best on this device (see webrtc-receiver memory).
-        sgm_ = cv::cuda::createStereoSGM(0, kNumDisparities, 10, 120, 5,
+        // numDisparities is the sgbm "max disparity" (128 standard / 256 extended);
+        // both are libSGM-valid (multiples of 16, <=256). Can be swapped live in
+        // nextFrameNV12 without a device reopen.
+        int numDisp = extended ? kNumDisparitiesExt : kNumDisparities;
+        sgbmBuiltDisp_ = numDisp;
+        maxDispRange_ = numDisp;
+        sgm_ = cv::cuda::createStereoSGM(0, numDisp, 10, 120, 5,
                                          cv::cuda::StereoSGM::MODE_HH4);
     }
 
@@ -138,15 +152,11 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         cv::Mat dm = imgToMat(disp);  // CV_8U or CV_16U disparity
         cv::cuda::GpuMat g;
         g.upload(dm);
-        if (g.type() != CV_8U) {
-            // Normalize 16-bit disparity to 8-bit by its current max.
-            double mn, mx;
-            cv::cuda::minMax(g, &mn, &mx);
-            if (mx <= 0) mx = 1.0;
-            g.convertTo(gDisp8_, CV_8U, 255.0 / mx);
-        } else {
-            gDisp8_ = g;  // already 8-bit, brightness ~ disparity
-        }
+        // Fixed (non-adaptive) normalization: 255 == maxDispRange_ disparity, for
+        // both 8-bit and 16-bit-subpixel disparity. Deterministic so the white-point
+        // slider and extended toggle behave predictably (no per-frame auto-scaling
+        // fighting the manual control). convertTo handles CV_8U and CV_16U sources.
+        g.convertTo(gDisp8_, CV_8U, 255.0 / maxDispRange_);
     } else {
         bool _to = false;
         auto lf = leftQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
@@ -157,10 +167,20 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         gUpR_.upload(imgToMat(rf));
         cv::cuda::remap(gUpL_, gRectL_, m1x_, m1y_, cv::INTER_LINEAR);
         cv::cuda::remap(gUpR_, gRectR_, m2x_, m2y_, cv::INTER_LINEAR);
+        // Live extended-range swap (control thread flips sgbmExtended_): recreate the
+        // SGM with the new numDisparities + update the normalization divisor. Render
+        // thread only -> no lock needed for sgm_/maxDispRange_.
+        int wantDisp = sgbmExtended_.load() ? kNumDisparitiesExt : kNumDisparities;
+        if (wantDisp != sgbmBuiltDisp_) {
+            sgm_ = cv::cuda::createStereoSGM(0, wantDisp, 10, 120, 5,
+                                             cv::cuda::StereoSGM::MODE_HH4);
+            sgbmBuiltDisp_ = wantDisp;
+            maxDispRange_ = wantDisp;
+        }
         sgm_->compute(gRectL_, gRectR_, gDisp16_);            // CV_16S, x16, neg=invalid
         gDisp16_.convertTo(gDispF_, CV_32F, 1.0 / 16.0);      // float disparity
         cv::cuda::threshold(gDispF_, gDispF_, 0.0, 0.0, cv::THRESH_TOZERO);  // neg -> 0
-        gDispF_.convertTo(gDisp8_, CV_8U, 255.0 / kNumDisparities);          // brightness ~ disp
+        gDispF_.convertTo(gDisp8_, CV_8U, 255.0 / maxDispRange_);            // 255 == maxDispRange_
     }
     stretchAndPackNV12(gDisp8_, nv12Out);
     return true;
@@ -170,36 +190,45 @@ void DepthPipeline::stretchAndPackNV12(const cv::cuda::GpuMat& disp8,
                                        cv::cuda::GpuMat& nv12Out) {
     const int W = disp8.cols, H = disp8.rows;
 
-    // Percentile (2/98) over valid pixels via a 256-bin GPU histogram; only the
-    // tiny histogram crosses to the host.
-    cv::cuda::histEven(disp8, gHist_, 256, 0, 256);
-    cv::Mat hist;
-    gHist_.download(hist);  // 1x256 CV_32S
-    const int* h = hist.ptr<int>(0);
-    long long total = 0;
-    for (int i = 1; i < 256; ++i) total += h[i];  // bin 0 = no-match, excluded
+    if (autoNorm_) {
+        // Adaptive 2/98 percentile stretch over valid pixels via a 256-bin GPU
+        // histogram; only the tiny histogram crosses to the host.
+        cv::cuda::histEven(disp8, gHist_, 256, 0, 256);
+        cv::Mat hist;
+        gHist_.download(hist);  // 1x256 CV_32S
+        const int* h = hist.ptr<int>(0);
+        long long total = 0;
+        for (int i = 1; i < 256; ++i) total += h[i];  // bin 0 = no-match, excluded
 
-    double lo = 0, hi = 255;
-    if (total > 0) {
-        long long loCount = (long long)(0.02 * total);
-        long long hiCount = (long long)(0.98 * total);
-        long long acc = 0;
-        lo = 1; hi = 255;
-        for (int i = 1; i < 256; ++i) {
-            acc += h[i];
-            if (acc <= loCount) lo = i;
-            if (acc <= hiCount) hi = i;
+        double lo = 0, hi = 255;
+        if (total > 0) {
+            long long loCount = (long long)(0.02 * total);
+            long long hiCount = (long long)(0.98 * total);
+            long long acc = 0;
+            lo = 1; hi = 255;
+            for (int i = 1; i < 256; ++i) {
+                acc += h[i];
+                if (acc <= loCount) lo = i;
+                if (acc <= hiCount) hi = i;
+            }
+            const double a = 0.1;  // EMA, anti-flicker (matches transform.py)
+            if (!haveEma_) { loEma_ = lo; hiEma_ = hi; haveEma_ = true; }
+            else { loEma_ = (1 - a) * loEma_ + a * lo; hiEma_ = (1 - a) * hiEma_ + a * hi; }
+            lo = loEma_; hi = hiEma_;
+            if (hi <= lo) hi = lo + 1.0;
         }
-        const double a = 0.1;  // EMA, anti-flicker (matches transform.py)
-        if (!haveEma_) { loEma_ = lo; hiEma_ = hi; haveEma_ = true; }
-        else { loEma_ = (1 - a) * loEma_ + a * lo; hiEma_ = (1 - a) * hiEma_ + a * hi; }
-        lo = loEma_; hi = hiEma_;
-        if (hi <= lo) hi = lo + 1.0;
-    }
 
-    // out = clamp((disp8 - lo) * 255/(hi-lo)) on the GPU, then re-zero no-match.
-    const double scale = 255.0 / (hi - lo);
-    disp8.convertTo(gStretch_, CV_8U, scale, -lo * scale);
+        // out = clamp((disp8 - lo) * 255/(hi-lo)) on the GPU.
+        const double scale = 255.0 / (hi - lo);
+        disp8.convertTo(gStretch_, CV_8U, scale, -lo * scale);
+    } else {
+        // Manual white-point: disp8 is absolute (255 == maxDispRange_). The slider
+        // frac in (0,1] sets where full white lands as a fraction of that range;
+        // lower frac => brighter (near objects saturate sooner). saturate_cast clamps.
+        const float frac = std::max(0.02f, std::min(1.0f, maxDispFrac_.load()));
+        haveEma_ = false;  // drop stale EMA so re-enabling auto restarts cleanly
+        disp8.convertTo(gStretch_, CV_8U, 1.0 / frac);
+    }
     cv::cuda::compare(disp8, 0, gMask_, cv::CMP_EQ);  // no-match mask
     gStretch_.setTo(cv::Scalar(0), gMask_);
 

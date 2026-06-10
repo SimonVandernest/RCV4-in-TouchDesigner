@@ -30,6 +30,7 @@ std::string exeDir() {
 // DEPTH server (run NON-SIMULTANEOUSLY with the RGB server -- single OAK device).
 // depthai -> GPU SGBM/stereo -> NVENC H.264 -> ffmpeg(RTSP) -> TouchDesigner.
 // Control on :8080: POST /backend {stereo|sgbm}, /illumination {flood,laser},
+// /disparity {auto,max_disparity} (live norm), /extended {enabled} (rebuild),
 // /shutdown. Args: [backend=stereo|sgbm] [rtspUrl]
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
@@ -59,16 +60,21 @@ int main(int argc, char** argv) {
     std::mutex pipeMtx;
     std::shared_ptr<DepthPipeline> pipe;
     std::atomic<bool> forceIdr{true};
+    std::atomic<bool> g_extended{false};  // desired stereo extended-disparity state
 
     auto buildPipe = [&](const std::string& b, std::string& err) -> bool {
         std::lock_guard<std::mutex> lk(pipeMtx);
-        if (pipe && pipe->running() && pipe->backend() == b) return true;
+        // Skip rebuild if backend AND effective extended-range already match (a stereo
+        // extended toggle reuses the same backend but must still rebuild; sgbm range
+        // changes live and never reaches here).
+        if (pipe && pipe->running() && pipe->backend() == b &&
+            pipe->extended() == g_extended.load()) return true;
         pipe.reset();  // device runs one pipeline at a time; release the old first
         std::this_thread::sleep_for(std::chrono::milliseconds(800));  // let the OAK close
         for (int attempt = 0; attempt < 15; ++attempt) {
             try {
                 auto p = std::make_shared<DepthPipeline>();
-                p->start(b);
+                p->start(b, g_extended.load());
                 pipe = p;
                 forceIdr = true;
                 return true;
@@ -102,6 +108,26 @@ int main(int argc, char** argv) {
     });
     ctrl.setBackend([&](const std::string& mode, std::string& e) -> bool {
         return buildPipe(mode, e);
+    });
+    ctrl.setDisparity([&](bool autoNorm, float frac, std::string& e) -> bool {
+        std::shared_ptr<DepthPipeline> p;
+        { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; }
+        if (!p) { e = "device not ready"; return false; }
+        p->setNormalization(autoNorm, frac);  // live, no rebuild
+        return true;
+    });
+    ctrl.setExtended([&](bool enabled, std::string& e) -> bool {
+        g_extended = enabled;
+        std::shared_ptr<DepthPipeline> p;
+        std::string b;
+        { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; b = pipe ? pipe->backend() : "stereo"; }
+        if (b == "sgbm") {
+            // Host SGBM: swap the StereoSGM range live (no device reopen / rebuild).
+            if (!p) { e = "device not ready"; return false; }
+            p->setSgbmExtended(enabled);
+            return true;
+        }
+        return buildPipe(b, e);  // stereo: range is build-time -> rebuild
     });
     ctrl.setShutdown([&]() { g_run = false; });
     ctrl.start(8080);

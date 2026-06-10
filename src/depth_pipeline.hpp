@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <memory>
 #include <string>
 #include <opencv2/core/cuda.hpp>
@@ -21,8 +22,23 @@ public:
     DepthPipeline() = default;
     ~DepthPipeline() { stop(); }
 
-    bool start(const std::string& backend);
+    bool start(const std::string& backend, bool extended = false);
     void stop();
+
+    // Disparity-to-grayscale normalization control (live, no rebuild).
+    // autoNorm=true  -> adaptive 2/98 percentile stretch (default).
+    // autoNorm=false -> fixed white-point: disparity == frac*maxDispRange_ maps to
+    //                   full white. frac in (0,1]; lower frac = brighter (near clip).
+    void setNormalization(bool autoNorm, float frac) {
+        autoNorm_ = autoNorm;
+        maxDispFrac_ = frac;
+    }
+
+    // Extended disparity range. stereo path is build-time (setExtendedDisparity,
+    // needs a rebuild). sgbm path is host-side, so this live setter just flags a
+    // StereoSGM swap (128 <-> 256) that nextFrameNV12 applies on the render thread
+    // -- no device reopen / pipeline rebuild.
+    void setSgbmExtended(bool e) { sgbmExtended_ = e; }
 
     // Blocks (1s timeout) for the next disparity frame and fills nv12Out
     // (CV_8U, rows = H*3/2). Returns false on timeout/error.
@@ -32,6 +48,9 @@ public:
     int width()  const { return width_; }
     int height() const { return height_; }
     const std::string& backend() const { return backend_; }
+    // Current EFFECTIVE extended state: sgbm reflects the live SGM swap, stereo the
+    // build-time flag. Used by main's buildPipe to decide if a rebuild is needed.
+    bool extended() const { return (backend_ == "sgbm") ? sgbmExtended_.load() : extended_; }
     bool running() const { return pipeline_ && pipeline_->isRunning(); }
 
 private:
@@ -40,8 +59,25 @@ private:
     void stretchAndPackNV12(const cv::cuda::GpuMat& disp8, cv::cuda::GpuMat& nv12Out);
 
     std::string backend_ = "stereo";
+    bool extended_ = false;  // stereo extended-disparity range this pipeline was built with
     int width_ = 1280, height_ = 800;
-    static constexpr int kNumDisparities = 128;
+    static constexpr int kNumDisparities = 128;     // sgbm standard search range
+    static constexpr int kNumDisparitiesExt = 256;  // sgbm extended search range
+
+    // Absolute max disparity for the active config (stereo: getMaxDisparity(),
+    // accounts for extended + subpixel; sgbm: the StereoSGM numDisparities).
+    // 255 == this value. Read+written only on the render thread.
+    double maxDispRange_ = kNumDisparities;
+
+    // Live normalization control (see setNormalization()).
+    std::atomic<bool> autoNorm_{true};
+    std::atomic<float> maxDispFrac_{1.0f};
+
+    // Live sgbm extended-range control. sgbmExtended_ is the desired state (set by
+    // the control thread via setSgbmExtended); sgbmBuiltDisp_ is what sgm_ was last
+    // built with (render thread only) -- nextFrameNV12 recreates sgm_ when they differ.
+    std::atomic<bool> sgbmExtended_{false};
+    int sgbmBuiltDisp_ = kNumDisparities;
 
     std::shared_ptr<dai::Pipeline> pipeline_;
     std::shared_ptr<dai::Device> device_;
