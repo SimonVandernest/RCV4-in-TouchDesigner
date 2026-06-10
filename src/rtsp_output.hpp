@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -11,6 +12,12 @@
 //
 // MediaMTX drops the published path when ffmpeg exits, so write() self-respawns
 // ffmpeg on a broken pipe -> survives TD connect/disconnect cycles.
+//
+// MediaMTX ALSO drops an idle publisher session (readTimeout ~10s). After a long
+// frame gap (e.g. a pipeline rebuild) ffmpeg can sit alive but unregistered,
+// blocked on stdin with a dead RTSP socket -- writes then succeed into the pipe
+// while nothing is published (permanent 404). So write() force-respawns ffmpeg
+// whenever the gap since the last write exceeds the respawn threshold.
 class RtspOutput {
 public:
     RtspOutput() = default;
@@ -31,4 +38,5 @@ private:
     std::string ffmpegExe_, rtspUrl_;
     int fps_ = 30;
     bool respawned_ = false;
+    std::chrono::steady_clock::time_point lastWrite_{};
 };
