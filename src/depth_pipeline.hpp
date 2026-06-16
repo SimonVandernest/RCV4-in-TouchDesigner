@@ -1,7 +1,10 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 #include <opencv2/core/cuda.hpp>
 #include <opencv2/cudastereo.hpp>
 #include <depthai/depthai.hpp>
@@ -14,9 +17,19 @@
 // server (ColorPipeline / rgb_server) run NON-SIMULTANEOUSLY -- so depth gets the
 // whole device + the full PoE link (60fps, lowest latency, no contention).
 //
-// Two backends, selected at start():
-//   "stereo" -> on-device StereoDepth (OAK hardware block matching)
-//   "sgbm"   -> host GPU SGBM: cuda undistort-rectify remap + cuda StereoSGM
+// Three backends, selected at start():
+//   "stereo"     -> on-device StereoDepth (OAK hardware block matching)
+//   "sgbm"       -> host GPU SGBM: cuda undistort-rectify remap + cuda StereoSGM
+//   "pointcloud" -> on-device StereoDepth + ImageAlign (depth aligned to CAM_A
+//                   color). Luma = metric depth normalized over a live [near,far]
+//                   window (closer = brighter). The SAME pipeline also H.264-encodes
+//                   the CAM_A color ON THE DEVICE (drain via nextColorEncoded) and
+//                   caches the latest aligned depth16 host-side so latestPointCloud()
+//                   can unproject an XYZ point cloud ON DEMAND. The dai PointCloud
+//                   node is intentionally NOT used: its XYZ output would stream
+//                   continuously over the PoE link at ~6x the depth16 bitrate
+//                   (~3 Gbps at 1280x800) -- host unprojection from the aligned
+//                   depth we already receive is mathematically identical.
 class DepthPipeline {
 public:
     DepthPipeline() = default;
@@ -49,6 +62,43 @@ public:
     // (CV_8U, rows = H*3/2). Returns false on timeout/error.
     bool nextFrameNV12(cv::cuda::GpuMat& nv12Out);
 
+    // ---- pointcloud backend only ----
+
+    // Live metric normalization window for the depth->grayscale RTSP stream
+    // (mm; closer = brighter, z<near saturates white, z>far black, invalid black).
+    void setPointCloudRange(float nearMm, float farMm) {
+        if (farMm <= nearMm + 1.f) farMm = nearMm + 1.f;
+        pcNear_ = nearMm;
+        pcFar_ = farMm;
+    }
+
+    // Point cloud config (mirrors the depthai PointCloud example's showcase params):
+    // sparse: drop invalid points (organized WxH grid otherwise);
+    // unit:   "mm" | "m" (uniform scale composed into the matrix);
+    // target: "none"|"cama"|"camb"|"camc" -- target coordinate system, composed from
+    //         device calibration extrinsics (points are natively in CAM_A frame
+    //         since depth is aligned to color);
+    // custom: row-major user 4x4 applied last.
+    // Final matrix M = custom * extrinsics(CAM_A->target) * scale(unit); written to
+    // outMatrix (row-major) so the HTTP response can hand it to TouchDesigner's GLSL
+    // reconstruction, keeping both paths identical. Live, no rebuild.
+    bool setPointCloudConfig(bool sparse, const std::string& unit, const std::string& target,
+                             const std::array<float, 16>& custom,
+                             std::array<float, 16>& outMatrix, std::string& err);
+
+    // Drains the on-device H.264 color stream (Annex-B AUs). 1s timeout.
+    bool nextColorEncoded(std::vector<uint8_t>& out);
+
+    // Builds a binary point-cloud blob from the latest cached aligned depth frame:
+    // 20-byte LE header {u32 magic 'PCD1', u32 width, u32 height, u32 numPoints,
+    // u32 flags (bit0 = sparse)} + float32 xyz per point (organized = row-major
+    // grid, invalid = 0,0,0). Pinhole unprojection with the composed matrix applied.
+    bool latestPointCloud(std::vector<uint8_t>& blob, std::string& err);
+
+    // CAM_A intrinsics at the aligned-depth resolution + the live near/far window,
+    // as JSON for GET /intrinsics (TD's GLSL unprojection uniforms).
+    std::string intrinsicsJson() const;
+
     std::shared_ptr<dai::Device> device() const { return device_; }
     int width()  const { return width_; }
     int height() const { return height_; }
@@ -64,6 +114,8 @@ private:
     void buildRectifyMaps();
     // disp8: CV_8U HxW, brightness proportional to disparity, 0 = no match.
     void stretchAndPackNV12(const cv::cuda::GpuMat& disp8, cv::cuda::GpuMat& nv12Out);
+    // gray8 -> NV12 (luma = gray8, chroma neutral 128).
+    void packNV12(const cv::cuda::GpuMat& gray8, cv::cuda::GpuMat& nv12Out);
 
     std::string backend_ = "stereo";
     int width_ = 1280, height_ = 800;
@@ -99,9 +151,23 @@ private:
     std::shared_ptr<dai::Device> device_;
 
     // Output queues (size 1, non-blocking => latest frame only)
-    std::shared_ptr<dai::MessageQueue> dispQueue_;   // stereo backend
-    std::shared_ptr<dai::MessageQueue> leftQueue_;   // sgbm backend
-    std::shared_ptr<dai::MessageQueue> rightQueue_;  // sgbm backend
+    std::shared_ptr<dai::MessageQueue> dispQueue_;     // stereo backend
+    std::shared_ptr<dai::MessageQueue> leftQueue_;     // sgbm backend
+    std::shared_ptr<dai::MessageQueue> rightQueue_;    // sgbm backend
+    std::shared_ptr<dai::MessageQueue> alignedQueue_;  // pointcloud: aligned depth16
+    std::shared_ptr<dai::MessageQueue> colorEncQueue_; // pointcloud: device H.264 color
+
+    // pointcloud backend state. near/far are atomics (control thread writes, render
+    // thread reads). The latest aligned depth + composed matrix live under pcMtx_
+    // (render thread caches each frame; HTTP threads snapshot for the raw tap).
+    std::atomic<float> pcNear_{300.f}, pcFar_{4000.f};  // mm
+    mutable std::mutex pcMtx_;
+    cv::Mat pcDepth_;          // CV_16U latest aligned depth (host copy)
+    uint32_t pcSeq_ = 0;
+    bool pcSparse_ = false;
+    std::array<float, 16> pcMatrix_{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    double pcFx_ = 0, pcFy_ = 0, pcCx_ = 0, pcCy_ = 0;  // CAM_A @ width_ x height_
+    cv::cuda::GpuMat gDepth16_, gDepthMask_;            // pc render scratch
 
     // SGBM GPU state
     cv::Ptr<cv::cuda::StereoSGM> sgm_;

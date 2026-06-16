@@ -11,7 +11,7 @@ class HttpCtl { public: httplib::Server svr; };
 static void cors(httplib::Response& r) {
     r.set_header("Access-Control-Allow-Origin", "*");
     r.set_header("Access-Control-Allow-Headers", "*");
-    r.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+    r.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 }
 
 ControlServer::ControlServer() = default;
@@ -127,6 +127,71 @@ bool ControlServer::start(int port) {
         res.status = ok ? 200 : 500;
         res.set_content(json({{"ok", ok}, {"enabled", enabled}, {"error", err}}).dump(),
                         "application/json");
+    });
+
+    svr.Post("/pointcloud", [this](const httplib::Request& req, httplib::Response& res) {
+        cors(res);
+        if (!pointCloudFn_) { res.status = 500; return; }
+        float nearMm = 300.f, farMm = 4000.f;
+        bool sparse = false;
+        std::string unit = "mm", target = "none";
+        std::array<float, 16> custom{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        try {
+            auto j = json::parse(req.body);
+            if (j.contains("near"))   nearMm = j["near"].get<float>();
+            if (j.contains("far"))    farMm  = j["far"].get<float>();
+            if (j.contains("sparse")) sparse = j["sparse"].get<bool>();
+            if (j.contains("unit"))   unit   = j["unit"].get<std::string>();
+            if (j.contains("target")) target = j["target"].get<std::string>();
+            if (j.contains("matrix")) {
+                auto m = j["matrix"];
+                if (!m.is_array() || m.size() != 16) throw std::runtime_error("matrix != 16");
+                for (int i = 0; i < 16; ++i) custom[i] = m[i].get<float>();
+            }
+        } catch (...) {
+            res.status = 400;
+            res.set_content(json({{"ok", false}, {"error", "invalid JSON"}}).dump(), "application/json");
+            return;
+        }
+        std::string err;
+        std::array<float, 16> composed{};
+        bool ok = pointCloudFn_(nearMm, farMm, sparse, unit, target, custom, composed, err);
+        if (!ok) {
+            res.status = err.find("not pointcloud") != std::string::npos ? 409 : 500;
+            res.set_content(json({{"ok", false}, {"error", err}}).dump(), "application/json");
+            return;
+        }
+        res.set_content(json({{"ok", true}, {"near", nearMm}, {"far", farMm},
+                              {"sparse", sparse}, {"unit", unit}, {"target", target},
+                              {"matrix", std::vector<float>(composed.begin(), composed.end())}})
+                            .dump(),
+                        "application/json");
+    });
+
+    svr.Get("/intrinsics", [this](const httplib::Request&, httplib::Response& res) {
+        cors(res);
+        if (!intrinsicsFn_) { res.status = 500; return; }
+        std::string body, err;
+        if (!intrinsicsFn_(body, err)) {
+            res.status = 409;
+            res.set_content(json({{"ok", false}, {"error", err}}).dump(), "application/json");
+            return;
+        }
+        res.set_content(body, "application/json");
+    });
+
+    svr.Get("/pointcloud/frame", [this](const httplib::Request&, httplib::Response& res) {
+        cors(res);
+        if (!pcFrameFn_) { res.status = 500; return; }
+        std::vector<uint8_t> blob;
+        std::string err;
+        if (!pcFrameFn_(blob, err)) {
+            res.status = 409;
+            res.set_content(json({{"ok", false}, {"error", err}}).dump(), "application/json");
+            return;
+        }
+        res.set_content(reinterpret_cast<const char*>(blob.data()), blob.size(),
+                        "application/octet-stream");
     });
 
     svr.Post("/shutdown", [this](const httplib::Request&, httplib::Response& res) {

@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -5,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <windows.h>
 #include <cuda.h>
@@ -29,9 +31,13 @@ std::string exeDir() {
 
 // DEPTH server (run NON-SIMULTANEOUSLY with the RGB server -- single OAK device).
 // depthai -> GPU SGBM/stereo -> NVENC H.264 -> ffmpeg(RTSP) -> TouchDesigner.
-// Control on :8080: POST /backend {stereo|sgbm}, /illumination {flood,laser},
-// /disparity {auto,max_disparity} (live norm), /extended {enabled} (rebuild),
-// /shutdown. Args: [backend=stereo|sgbm] [rtspUrl]
+// The "pointcloud" backend additionally publishes the device-encoded CAM_A color
+// (pixel-aligned to the depth stream) to /rgb, exposes GET /intrinsics and an
+// on-demand raw XYZ tap at GET /pointcloud/frame.
+// Control on :8080: POST /backend {stereo|sgbm|pointcloud}, /illumination
+// {flood,laser}, /disparity {auto,max_disparity} (live norm), /extended {enabled},
+// /pointcloud {near,far,sparse,unit,target,matrix} (live), /shutdown.
+// Args: [backend=stereo|sgbm|pointcloud] [rtspUrl]
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     std::signal(SIGINT, onSignal);
@@ -62,6 +68,26 @@ int main(int argc, char** argv) {
     std::atomic<bool> forceIdr{true};
     std::atomic<bool> g_extended{false};  // desired stereo extended-disparity state
 
+    // Desired point-cloud config. Lives HERE (not on DepthPipeline) so it survives
+    // backend rebuilds; re-applied to a fresh pointcloud pipeline after buildPipe.
+    struct PcCfg {
+        float nearMm = 300.f, farMm = 4000.f;
+        bool sparse = false;
+        std::string unit = "mm", target = "none";
+        std::array<float, 16> custom{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    };
+    std::mutex pcCfgMtx;
+    PcCfg pcCfg;
+    auto applyPcCfg = [&](const std::shared_ptr<DepthPipeline>& p) {
+        PcCfg c;
+        { std::lock_guard<std::mutex> lk(pcCfgMtx); c = pcCfg; }
+        p->setPointCloudRange(c.nearMm, c.farMm);
+        std::array<float, 16> m;
+        std::string e;
+        if (!p->setPointCloudConfig(c.sparse, c.unit, c.target, c.custom, m, e))
+            std::cerr << "pointcloud config apply failed: " << e << "\n";
+    };
+
     auto buildPipe = [&](const std::string& b, std::string& err) -> bool {
         std::lock_guard<std::mutex> lk(pipeMtx);
         // Skip rebuild if backend AND effective extended-range already match (a stereo
@@ -79,6 +105,7 @@ int main(int argc, char** argv) {
             try {
                 auto p = std::make_shared<DepthPipeline>();
                 p->start(b, g_extended.load());
+                if (b == "pointcloud") applyPcCfg(p);
                 pipe = p;
                 forceIdr = true;
                 return true;
@@ -97,6 +124,32 @@ int main(int argc, char** argv) {
 
     RtspOutput rtspDepth;
     if (!rtspDepth.start(ffmpeg, depthUrl, FPS)) return 1;
+
+    // Color stream for the pointcloud backend (device-encoded CAM_A, pixel-aligned
+    // to the depth stream). configure() = lazy: ffmpeg only spawns on first write,
+    // i.e. only while the pointcloud backend is actually producing color.
+    RtspOutput rtspRgb;
+    rtspRgb.configure(ffmpeg, "rtsp://127.0.0.1:8554/rgb", FPS);
+    std::thread colorTh([&]() {
+        std::vector<uint8_t> pkt;
+        while (g_run) {
+            std::shared_ptr<DepthPipeline> p;
+            { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; }
+            if (!p || p->backend() != "pointcloud") {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            bool got = false;
+            try {
+                got = p->nextColorEncoded(pkt);
+            } catch (const std::exception& e) {
+                std::cerr << "color frame error: " << e.what() << "\n";
+            }
+            p.reset();  // release before the (possibly blocking) RTSP write
+            if (!got) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+            rtspRgb.write(pkt);  // OAK Annex-B H.264 -> ffmpeg -c:v copy -> RTSP
+        }
+    });
 
     ControlServer ctrl;
     ctrl.setIllumination([&](const double* flood, const double* laser, std::string& e) -> bool {
@@ -136,6 +189,34 @@ int main(int argc, char** argv) {
         if (p && p->setStereoExtended(enabled)) return true;
         return buildPipe(b, e);  // fallback (e.g. no pipeline yet)
     });
+    ctrl.setPointCloud([&](float nearMm, float farMm, bool sparse, const std::string& unit,
+                           const std::string& target, const std::array<float, 16>& custom,
+                           std::array<float, 16>& outMatrix, std::string& e) -> bool {
+        {
+            // Always store: a fresh pointcloud pipeline re-applies via applyPcCfg,
+            // so config sent while another backend runs isn't lost.
+            std::lock_guard<std::mutex> lk(pcCfgMtx);
+            pcCfg = {nearMm, farMm, sparse, unit, target, custom};
+        }
+        std::shared_ptr<DepthPipeline> p;
+        { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; }
+        if (!p || p->backend() != "pointcloud") { e = "backend is not pointcloud"; return false; }
+        p->setPointCloudRange(nearMm, farMm);
+        return p->setPointCloudConfig(sparse, unit, target, custom, outMatrix, e);
+    });
+    ctrl.setIntrinsics([&](std::string& body, std::string& e) -> bool {
+        std::shared_ptr<DepthPipeline> p;
+        { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; }
+        if (!p || p->backend() != "pointcloud") { e = "backend is not pointcloud"; return false; }
+        body = p->intrinsicsJson();
+        return true;
+    });
+    ctrl.setPcFrame([&](std::vector<uint8_t>& blob, std::string& e) -> bool {
+        std::shared_ptr<DepthPipeline> p;
+        { std::lock_guard<std::mutex> lk(pipeMtx); p = pipe; }
+        if (!p || p->backend() != "pointcloud") { e = "backend is not pointcloud"; return false; }
+        return p->latestPointCloud(blob, e);
+    });
     ctrl.setShutdown([&]() { g_run = false; });
     ctrl.start(8080);
 
@@ -168,7 +249,9 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "DEPTH server shutting down...\n";
+    if (colorTh.joinable()) colorTh.join();
     rtspDepth.stop();
+    rtspRgb.stop();
     ctrl.stop();
     { std::lock_guard<std::mutex> lk(pipeMtx); pipe.reset(); }
     encoder.destroy();

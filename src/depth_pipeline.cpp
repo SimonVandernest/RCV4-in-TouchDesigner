@@ -1,5 +1,6 @@
 #include "depth_pipeline.hpp"
 
+#include <cstdio>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -42,7 +43,9 @@ cv::Mat imgToMat(const std::shared_ptr<dai::ImgFrame>& f) {
 }  // namespace
 
 bool DepthPipeline::start(const std::string& backend, bool extended) {
-    backend_ = (backend == "sgbm") ? "sgbm" : "stereo";
+    backend_ = (backend == "sgbm") ? "sgbm"
+             : (backend == "pointcloud") ? "pointcloud"
+             : "stereo";
     stereoExtended_ = extended;  // stereo: live range (runtime config), seeded
     sgbmExtended_ = extended;    // sgbm: live range, seeded from the requested state
     maxDispRange_ = kNumDisparities;  // overwritten below per backend
@@ -87,6 +90,43 @@ bool DepthPipeline::start(const std::string& backend, bool extended) {
         // a pipeline rebuild (device reopen). Must be created before start().
         stereoCfgQueue_ = stereo->inputConfig.createInputQueue();
         dispQueue_ = stereo->disparity.createOutputQueue(1, false);
+    } else if (backend_ == "pointcloud") {
+        // On-device StereoDepth (same settings as "stereo"), metric DEPTH output
+        // aligned to CAM_A color via the on-device ImageAlign (RVC4 path of the
+        // depthai PointCloud example). Color is H.264-encoded on the device from
+        // the SAME camera output that drives the alignment, so the two RTSP
+        // streams are pixel-aligned -- TD colorizes points by index.
+        auto leftOut  = monoLeft->requestOutput(size, dai::ImgFrame::Type::NV12,
+                                                dai::ImgResizeMode::CROP, 60.0f);
+        auto rightOut = monoRight->requestOutput(size, dai::ImgFrame::Type::NV12,
+                                                 dai::ImgResizeMode::CROP, 60.0f);
+        auto stereo = pipeline_->create<dai::node::StereoDepth>();
+        leftOut->link(stereo->left);
+        rightOut->link(stereo->right);
+        stereo->setRectification(true);
+        stereo->setLeftRightCheck(true);
+        stereo->initialConfig->setExtendedDisparity(extended);
+        stereo->initialConfig->setMedianFilter(dai::StereoDepthConfig::MedianFilter::KERNEL_7x7);
+        stereoCfgTemplate_ = stereo->initialConfig;
+        stereoCfgQueue_ = stereo->inputConfig.createInputQueue();  // live extended toggle
+
+        auto color = pipeline_->create<dai::node::Camera>()->build(dai::CameraBoardSocket::CAM_A);
+        auto colorOut = color->requestOutput(size, dai::ImgFrame::Type::NV12,
+                                             dai::ImgResizeMode::CROP, 60.0f);
+
+        auto align = pipeline_->create<dai::node::ImageAlign>();
+        stereo->depth.link(align->input);
+        colorOut->link(align->inputAlignTo);
+        alignedQueue_ = align->outputAligned.createOutputQueue(1, false);
+
+        auto enc = pipeline_->create<dai::node::VideoEncoder>();
+        enc->setDefaultProfilePreset(60.0f, dai::VideoEncoderProperties::Profile::H264_MAIN);
+        enc->setRateControlMode(dai::VideoEncoderProperties::RateControlMode::CBR);
+        enc->setBitrateKbps(8000);
+        enc->setNumBFrames(0);            // low latency, monotonic DTS for -c:v copy
+        enc->setKeyframeFrequency(60);    // ~1 keyframe/sec for RTSP late-joiners
+        colorOut->link(enc->input);       // colorOut fans out: align + encoder
+        colorEncQueue_ = enc->out.createOutputQueue(8, false);
     } else {
         // Host GPU SGBM: pull rectified-on-host grayscale mono pairs.
         auto leftOut  = monoLeft->requestOutput(size, dai::ImgFrame::Type::GRAY8,
@@ -113,6 +153,17 @@ bool DepthPipeline::start(const std::string& backend, bool extended) {
     // calibration (sgbm rectify maps) and runtime IR illumination control.
     device_ = pipeline_->getDefaultDevice();
     if (backend_ == "sgbm") buildRectifyMaps();
+    if (backend_ == "pointcloud") {
+        // CAM_A intrinsics at the aligned-depth resolution: the unprojection basis
+        // for both latestPointCloud() here and the GLSL reconstruction in TD.
+        auto calib = device_->readCalibration();
+        cv::Mat K = toMat3x3(calib.getCameraIntrinsics(dai::CameraBoardSocket::CAM_A,
+                                                       width_, height_));
+        pcFx_ = K.at<double>(0, 0);
+        pcFy_ = K.at<double>(1, 1);
+        pcCx_ = K.at<double>(0, 2);
+        pcCy_ = K.at<double>(1, 2);
+    }
 
     std::cout << "DepthPipeline started (backend=" << backend_ << ")\n";
     return true;
@@ -127,13 +178,17 @@ void DepthPipeline::stop() {
     dispQueue_.reset();
     leftQueue_.reset();
     rightQueue_.reset();
+    alignedQueue_.reset();
+    colorEncQueue_.reset();
     stereoCfgQueue_.reset();
     stereoCfgTemplate_.reset();
     haveEma_ = false;
 }
 
 bool DepthPipeline::setStereoExtended(bool e) {
-    if (backend_ != "stereo" || !stereoCfgQueue_ || !stereoCfgTemplate_) return false;
+    // stereo AND pointcloud both run an on-device StereoDepth with a runtime
+    // config channel; only sgbm takes the host-side path.
+    if (backend_ == "sgbm" || !stereoCfgQueue_ || !stereoCfgTemplate_) return false;
     // Send a full config message (copy of the build-time config with the new
     // range) down the runtime inputConfig channel; the device applies it between
     // frames. The render thread swaps the normalization divisor via stereoExtended_.
@@ -171,6 +226,29 @@ void DepthPipeline::buildRectifyMaps() {
 }
 
 bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
+    if (backend_ == "pointcloud") {
+        bool _to = false;
+        auto df = alignedQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
+        if (_to || !df) return false;
+        cv::Mat dm = imgToMat(df);  // CV_16U metric depth (mm), 0 = invalid
+        if (dm.empty() || dm.type() != CV_16UC1) return false;
+        {
+            // Cache for the on-demand raw tap (latestPointCloud). ~2MB memcpy.
+            std::lock_guard<std::mutex> lk(pcMtx_);
+            dm.copyTo(pcDepth_);
+            ++pcSeq_;
+        }
+        gDepth16_.upload(dm);
+        // v = 255*(far-z)/(far-near): z<=near saturates white, z>=far black
+        // (saturate_cast clamps both ends), invalid (z==0) masked to black.
+        const double nearMm = pcNear_.load(), farMm = pcFar_.load();
+        const double a = -255.0 / (farMm - nearMm);
+        gDepth16_.convertTo(gDisp8_, CV_8U, a, 255.0 * farMm / (farMm - nearMm));
+        cv::cuda::compare(gDepth16_, 0, gDepthMask_, cv::CMP_EQ);
+        gDisp8_.setTo(cv::Scalar(0), gDepthMask_);
+        packNV12(gDisp8_, nv12Out);  // metric window, no disparity stretch
+        return true;
+    }
     if (backend_ == "stereo") {
         bool _to = false;
         auto disp = dispQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
@@ -262,10 +340,152 @@ void DepthPipeline::stretchAndPackNV12(const cv::cuda::GpuMat& disp8,
     }
     cv::cuda::compare(disp8, 0, gMask_, cv::CMP_EQ);  // no-match mask
     gStretch_.setTo(cv::Scalar(0), gMask_);
+    packNV12(gStretch_, nv12Out);
+}
 
-    // Pack NV12: Y = stretched gray, UV = neutral 128. Single GpuMat, rows=H*3/2.
+void DepthPipeline::packNV12(const cv::cuda::GpuMat& gray8, cv::cuda::GpuMat& nv12Out) {
+    // Pack NV12: Y = gray, UV = neutral 128. Single GpuMat, rows=H*3/2.
+    const int W = gray8.cols, H = gray8.rows;
     if (nv12Out.rows != H + H / 2 || nv12Out.cols != W || nv12Out.type() != CV_8U)
         nv12Out.create(H + H / 2, W, CV_8U);
-    gStretch_.copyTo(nv12Out.rowRange(0, H));
+    gray8.copyTo(nv12Out.rowRange(0, H));
     nv12Out.rowRange(H, H + H / 2).setTo(cv::Scalar(128));
+}
+
+bool DepthPipeline::nextColorEncoded(std::vector<uint8_t>& out) {
+    if (!colorEncQueue_) return false;
+    bool to = false;
+    auto f = colorEncQueue_->get<dai::EncodedFrame>(std::chrono::milliseconds(1000), to);
+    if (to || !f) return false;
+    auto data = f->getData();
+    out.assign(data.begin(), data.end());
+    return !out.empty();
+}
+
+namespace {
+// Row-major 4x4 multiply: out = a * b.
+std::array<float, 16> matMul4(const std::array<float, 16>& a, const std::array<float, 16>& b) {
+    std::array<float, 16> o{};
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            float s = 0.f;
+            for (int k = 0; k < 4; ++k) s += a[r * 4 + k] * b[k * 4 + c];
+            o[r * 4 + c] = s;
+        }
+    return o;
+}
+constexpr std::array<float, 16> kIdentity4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}  // namespace
+
+bool DepthPipeline::setPointCloudConfig(bool sparse, const std::string& unit,
+                                        const std::string& target,
+                                        const std::array<float, 16>& custom,
+                                        std::array<float, 16>& outMatrix, std::string& err) {
+    if (backend_ != "pointcloud") { err = "backend is not pointcloud"; return false; }
+    const float s = (unit == "m") ? 0.001f : 1.0f;  // depth is mm native
+
+    // Target coordinate system: points are in the CAM_A frame (depth aligned to
+    // color), so "none"/"cama" are identity; CAM_B/CAM_C come from calibration.
+    std::array<float, 16> ext = kIdentity4;
+    if (target == "camb" || target == "camc") {
+        if (!device_) { err = "device not ready"; return false; }
+        try {
+            auto dst = (target == "camb") ? dai::CameraBoardSocket::CAM_B
+                                          : dai::CameraBoardSocket::CAM_C;
+            auto E = device_->readCalibration()
+                         .getCameraExtrinsics(dai::CameraBoardSocket::CAM_A, dst);
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) ext[r * 4 + c] = E[r][c];
+            // depthai calibration translation is in CENTIMETERS; the rotation acts on
+            // unit-scaled points, so convert translation cm -> active unit (x10 to mm).
+            ext[3] *= 10.f * s;
+            ext[7] *= 10.f * s;
+            ext[11] *= 10.f * s;
+        } catch (const std::exception& e) {
+            err = std::string("extrinsics: ") + e.what();
+            return false;
+        }
+    } else if (!(target.empty() || target == "none" || target == "cama")) {
+        err = "unknown target '" + target + "'";
+        return false;
+    }
+
+    std::array<float, 16> scale = kIdentity4;
+    scale[0] = scale[5] = scale[10] = s;
+
+    outMatrix = matMul4(custom, matMul4(ext, scale));
+    {
+        std::lock_guard<std::mutex> lk(pcMtx_);
+        pcSparse_ = sparse;
+        pcMatrix_ = outMatrix;
+    }
+    return true;
+}
+
+bool DepthPipeline::latestPointCloud(std::vector<uint8_t>& blob, std::string& err) {
+    cv::Mat d;
+    bool sparse;
+    std::array<float, 16> M;
+    {
+        std::lock_guard<std::mutex> lk(pcMtx_);
+        if (pcDepth_.empty()) { err = "no depth frame yet"; return false; }
+        pcDepth_.copyTo(d);
+        sparse = pcSparse_;
+        M = pcMatrix_;
+    }
+    const uint32_t W = (uint32_t)d.cols, H = (uint32_t)d.rows;
+    const double fx = pcFx_, fy = pcFy_, cx = pcCx_, cy = pcCy_;
+    if (fx <= 0 || fy <= 0) { err = "no intrinsics"; return false; }
+
+    blob.clear();
+    blob.resize(20 + (size_t)W * H * 12);
+    auto put32 = [&](size_t off, uint32_t v) {
+        blob[off] = (uint8_t)(v);
+        blob[off + 1] = (uint8_t)(v >> 8);
+        blob[off + 2] = (uint8_t)(v >> 16);
+        blob[off + 3] = (uint8_t)(v >> 24);
+    };
+    put32(0, 0x31444350u);  // 'P','C','D','1' little-endian
+    put32(4, W);
+    put32(8, H);
+
+    // Pinhole unprojection (identical math to dai::node::PointCloud) with the
+    // composed matrix applied. Organized: every pixel, invalid = (0,0,0);
+    // sparse: invalid pixels skipped.
+    float* out = reinterpret_cast<float*>(blob.data() + 20);
+    uint32_t n = 0;
+    for (uint32_t v = 0; v < H; ++v) {
+        const uint16_t* row = d.ptr<uint16_t>(v);
+        for (uint32_t u = 0; u < W; ++u) {
+            const uint16_t z16 = row[u];
+            if (z16 == 0) {
+                if (!sparse) {
+                    out[n * 3] = out[n * 3 + 1] = out[n * 3 + 2] = 0.f;
+                    ++n;
+                }
+                continue;
+            }
+            const float z = (float)z16;  // mm
+            const float x = (float)((u - cx) * z / fx);
+            const float y = (float)((v - cy) * z / fy);
+            out[n * 3]     = M[0] * x + M[1] * y + M[2] * z + M[3];
+            out[n * 3 + 1] = M[4] * x + M[5] * y + M[6] * z + M[7];
+            out[n * 3 + 2] = M[8] * x + M[9] * y + M[10] * z + M[11];
+            ++n;
+        }
+    }
+    put32(12, n);
+    put32(16, sparse ? 1u : 0u);
+    blob.resize(20 + (size_t)n * 12);
+    return true;
+}
+
+std::string DepthPipeline::intrinsicsJson() const {
+    float nearMm = pcNear_.load(), farMm = pcFar_.load();
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,"
+                  "\"width\":%d,\"height\":%d,\"near\":%.1f,\"far\":%.1f,\"fps\":60}",
+                  pcFx_, pcFy_, pcCx_, pcCy_, width_, height_, nearMm, farMm);
+    return std::string(buf);
 }
