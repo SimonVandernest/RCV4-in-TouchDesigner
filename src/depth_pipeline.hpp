@@ -177,6 +177,8 @@ private:
     // SGBM GPU state
     std::unique_ptr<sgm::StereoSGM> sgm_;
     DevMat m1x_, m1y_, m2x_, m2y_;         // rectify maps on GPU (32F)
+    cv::Mat hDisp16_;                      // host CV_16S copy of gDisp16_ for filterSpeckles
+    cv::Mat speckleBuf_;                   // cv::filterSpeckles working buffer
 
     // Reusable GPU scratch
     DevMat gStereoIn_;                     // stereo backend disparity upload (8U/16U)
