@@ -2,8 +2,9 @@
 
 C++ rebuild of the Python `webrtc-streaming` server (aiortc + cv2.cuda) to cut
 latency. Replaces software encoding with **NVENC** and runs the host stereo
-**SGBM on the GPU** (OpenCV CUDA), keeping data on the GPU from depthai → SGBM →
-colorize → NVENC. Transport is **RTSP**: the NVENC H.264 stream is pushed to a
+**SGBM on the GPU** (libSGM + NPP + raw CUDA kernels — no OpenCV-CUDA), keeping
+data on the GPU from depthai → SGBM → colorize → NVENC. Transport is **RTSP**:
+the NVENC H.264 stream is pushed to a
 local **MediaMTX** relay (`third_party/mediamtx`), which TouchDesigner reads at
 `rtsp://127.0.0.1:8554/live`. A small HTTP control server (`:8080`) handles
 backend switching + illumination. (The earlier WebRTC/libdatachannel signaling
@@ -37,14 +38,20 @@ the current server, waits for the device to release, then launches the other).
 
 ## Prerequisites (one-time)
 1. **VS 2022 "Desktop development with C++"** workload + **C++ CMake tools** (provides `cl.exe`, `cmake`, `ninja`).
-2. **CUDA Toolkit 12.1** (already installed) — its `bin` must be on `PATH` at runtime (provides `cudart64_12.dll`, NPP, cuBLAS, cuFFT for the OpenCV-CUDA DLLs).
+2. **CUDA Toolkit 12.1** (already installed) — its `bin` must be on `PATH` at runtime (provides `cudart64_12.dll` + NPP `npp{c,ig,ist}64_12.dll` that depth_server links directly). nvcc compiles `src/depth_kernels.cu`.
 3. NVIDIA driver with NVENC (`nvEncodeAPI64.dll` in System32 — already present).
 
 ## Bundled dependencies (already fetched into `third_party/`)
 - `depthai-core-win64/depthai-core-v3.6.1-win64/` — prebuilt depthai C++ (`lib/cmake/depthai`).
   **Must be v3.4.0+**: IMX586 HFR (1280×720@480, 1920×1080@240) — i.e. RGB above 60fps —
   was added in depthai-core v3.4.0; v3.0.0 silently produces no frames above 60.
-- `opencv_cuda_4.10.0/` — prebuilt OpenCV 4.10 `opencv_world` with CUDA (cudastereo, cudawarping). CUDA 12.5 build; runs on the 12.1 runtime (DLLs are major-versioned).
+- `opencv413-sdk/` — official OpenCV **4.13.0** SDK (headers + `x64/vc16/lib/opencv_world4130.lib`),
+  extracted from `opencv-4.13.0-windows.exe` with 7-Zip (do not run the installer).
+  No CUDA modules — only `core`/`calib3d` are used (CPU). This is the SAME 4.13 that
+  `depthai-core.dll` v3.6.1 links, so a single `opencv_world4130.dll` covers both.
+- `libSGM/` — the semi-global-matching CUDA library (the engine OpenCV's `cudastereo`
+  wraps); built from source via `add_subdirectory` with `ENABLE_OPENCV_WRAPPER=OFF` and
+  `LIBSGM_SHARED=OFF` (static), so it adds no OpenCV-CUDA dependency and no runtime DLL.
 - `libdatachannel/` — built from source via `add_subdirectory` (bundles libjuice/usrsctp/libsrtp + nlohmann/json).
 - `nv-codec-headers/` — NVENC API header (runtime DLL is in System32).
 - `cpp-httplib/` — single-header HTTP server for the control API.
@@ -64,7 +71,7 @@ mbedTLS (TLS backend) is vendored: `third_party/mbedtls-3.6.2`, built/installed 
 cd oak-examples\streaming\rtsp-streaming-cpp
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64 ^
   -Ddepthai_DIR=third_party/depthai-core-win64/depthai-core-v3.6.1-win64/lib/cmake/depthai ^
-  -DOpenCV_DIR=third_party/opencv_cuda_4.10.0
+  -DOpenCV_DIR=third_party/opencv413-sdk/x64/vc16/lib
 cmake --build build --config Release
 ```
 
@@ -86,20 +93,21 @@ fixes (verbose C API). Build iteratively; see comments in `src/`.
 ## Runtime DLLs (deployment)
 The build copies nothing automatically; these are colocated in `build/Release/`
 beside the exe (or put their dirs on PATH):
-- `opencv_world4100.dll` (CUDA build — our code) + `opencv_world4130.dll`
-  (standard 4.13 — **depthai-core.dll v3.6.1 was built against OpenCV 4.13**, so its DLL
-  must be present to load or the exe fails with `0xC0000135 DLL_NOT_FOUND`; we never
-  exchange a cv::Mat across the two — see `imgToMat` in depth_pipeline.cpp, which wraps
-  depthai's raw getData()). `opencv_world4130.dll` is vendored at
-  `third_party/opencv413-dll/` — extract it from the official OpenCV 4.13.0 Windows
-  release with 7-Zip (`7z e opencv-4.13.0-windows.exe -o<dir> opencv_world4130.dll -r`);
-  do not run the installer. (depthai v3.0.0 used OpenCV 4.11 / `opencv_world4110.dll`.)
+- `opencv_world4130.dll` — the ONLY OpenCV DLL now. **depthai-core.dll v3.6.1 was built
+  against OpenCV 4.13**, so its DLL must be present to load or the exe fails with
+  `0xC0000135 DLL_NOT_FOUND`; our code links the same 4.13 (CPU `core`/`calib3d` only),
+  so one DLL covers both. We never exchange a cv::Mat across a DLL boundary — see
+  `imgToMat` in depth_pipeline.cpp, which wraps depthai's raw getData(). Vendored at
+  `third_party/opencv413-dll/` (DLL) / `third_party/opencv413-sdk/` (headers + .lib).
+  (The old CUDA-enabled `opencv_world4100.dll` is gone: GPU work is now libSGM + NPP +
+  raw kernels. depthai v3.0.0 used OpenCV 4.11 / `opencv_world4110.dll`.)
 - `depthai-core.dll`, `dynamic_calibration.dll` (depthai bin) + `libusb-1.0.dll`
   (from libusb 1.0.27 VS2022/MS64 — depthai USB transport).
 - `datachannel.dll` (libdatachannel; mbedTLS/libsrtp/libjuice/usrsctp are static in it).
-- CUDA 12.1 runtime: `cudart64_12, cublas64_12, cublasLt64_12, cufft64_11,
-  npp{c,ial,itc,ig,ist,idei,if,im,icc}64_12.dll` + `cudnn*64_9.dll`
-  (cuDNN from the TouchDesigner_vEnv; opencv_world imports it though we never call dnn).
+  libSGM is statically linked — no runtime DLL.
+- CUDA 12.1 runtime: `cudart64_12.dll` + NPP `npp{c,ig,ist}64_12.dll` (remap +
+  histogram; depth_server links these directly now). cuBLAS/cuFFT/cuDNN are no longer
+  needed (they were only OpenCV-CUDA's deps).
 - System: `nvcuda.dll`, `nvcuvid.dll`, `nvEncodeAPI64.dll` (driver).
 
 ## Run the tests (OAK must be connected)
@@ -115,10 +123,11 @@ backends. Exit 0 = all pass. Verified: 60 frames @1280x800 each backend.
 1. **mbedTLS needs `MBEDTLS_SSL_DTLS_SRTP`** (off by default) — enabled in
    `third_party/mbedtls-3.6.2/include/mbedtls/mbedtls_config.h` before build, else
    libdatachannel's dtlssrtptransport.cpp fails to compile.
-2. **OpenCV config pins CUDA exact 12.5.40** — relaxed `OpenCV_CUDA_VERSION` to
-   `12.1.105` in the vendored `x64/vc17/lib/OpenCVConfig.cmake` (CUDA 12.x is
-   minor-version ABI-compatible; DLLs are major-versioned).
-3. **VS2026 toolset** isn't mapped by OpenCV's top-level pack config — point
-   `OpenCV_DIR` directly at `.../opencv_cuda_4.10.0/x64/vc17/lib`.
+2. **Point `OpenCV_DIR` at the SDK's lib dir** (the folder containing
+   `OpenCVConfig.cmake`), i.e. `third_party/opencv413-sdk/x64/vc16/lib`. The official
+   4.13 SDK is CUDA-free, so the old CUDA-version pinning workaround is no longer needed.
+3. **libSGM CUDA arch**: the top-level `CMAKE_CUDA_ARCHITECTURES native` (settable via
+   `-DCMAKE_CUDA_ARCHITECTURES=...`) flows into the libSGM subproject; if libSGM's own
+   CMake forces an arch, pass the matching value.
 4. depthai's prebuilt config resolves nlohmann_json/libnop/XLink/xtensor from its
    own install root — that root is on CMAKE_PREFIX_PATH.
