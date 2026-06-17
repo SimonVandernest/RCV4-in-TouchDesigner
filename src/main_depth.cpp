@@ -221,7 +221,11 @@ int main(int argc, char** argv) {
         return p->latestPointCloud(blob, e);
     });
     ctrl.setShutdown([&]() { g_run = false; });
-    ctrl.start(8080);
+    if (!ctrl.start(8080)) {
+        std::cerr << "Control server failed to start on :8080 -- /shutdown and all "
+                     "controls will be unavailable.\n";
+        return 1;
+    }
 
     std::cout << "DEPTH server streaming (backend=" << backend << ") over RTSP. Control on :8080.\n";
 

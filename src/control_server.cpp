@@ -199,15 +199,32 @@ bool ControlServer::start(int port) {
         res.set_content("{\"ok\":true}", "application/json");
         if (shutdownFn_) shutdownFn_();
     });
+    // Bind synchronously so a failure (e.g. port already in use) is detected here
+    // instead of being swallowed by listen() on the background thread. Without this
+    // the control API -- including /shutdown -- silently does nothing while we
+    // falsely log "listening", which looks exactly like "shutdown does not work".
+    if (!svr.bind_to_port("0.0.0.0", port)) {
+        std::cerr << "Control server: failed to bind :" << port
+                  << " (port already in use?)\n";
+        http_.reset();
+        return false;
+    }
     th_ = std::thread([this, port]() {
         std::cout << "Control server listening on :" << port << "\n";
-        http_->svr.listen("0.0.0.0", port);
+        http_->svr.listen_after_bind();
     });
     return true;
 }
 
 void ControlServer::stop() {
-    if (http_) http_->svr.stop();
+    if (http_) {
+        // listen_after_bind() flips is_running_ true asynchronously on th_, and
+        // Server::stop() is a no-op while is_running_ is still false -- it would
+        // leave the listen socket open and hang the join below forever. Wait for
+        // the listener to be ready (or decommissioned) before stopping.
+        http_->svr.wait_until_ready();
+        http_->svr.stop();
+    }
     if (th_.joinable()) th_.join();
     http_.reset();
 }

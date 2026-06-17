@@ -156,7 +156,11 @@ int main(int argc, char** argv) {
         return ok;
     });
     ctrl.setShutdown([&]() { g_run = false; });
-    ctrl.start(8080);
+    if (!ctrl.start(8080)) {
+        std::cerr << "Control server failed to start on :8080 -- /shutdown and all "
+                     "controls will be unavailable.\n";
+        return 1;
+    }
 
     std::cout << "RGB server (on-device H264) " << cfg.w << "x" << cfg.h << "@" << cfg.fps
               << " over RTSP. Control on :8080.\n";
