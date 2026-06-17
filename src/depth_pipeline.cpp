@@ -12,6 +12,13 @@
 #include "depth_kernels.cuh"
 
 namespace {
+// Speckle filter tunables (x16 subpixel disparity units). maxDiff 32 == 2 px
+// tolerance within a blob; connected blobs smaller than maxSpeckleSize px are
+// invalidated. Raise maxSpeckleSize to remove larger streaks; raise maxDiff to
+// merge more into a blob before the size test.
+constexpr int kSpeckleMaxSize = 200;
+constexpr int kSpeckleMaxDiff = 32;
+
 cv::Mat toMat3x3(const std::vector<std::vector<float>>& v) {
     cv::Mat m(3, 3, CV_64F);
     for (int r = 0; r < 3; ++r)
@@ -226,11 +233,14 @@ void DepthPipeline::buildSgm(int disp) {
     gRectL_.create(height_, width_, 1);
     gRectR_.create(height_, width_, 1);
     gDisp16_.create(height_, width_, 2);
-    // P1=10, P2=120 measured best here. uniqueness 0.95 == OpenCV's "5" (% margin).
-    // subpixel ON => 16-bit output scaled x16 (matches the old CV_16S x16 path).
-    // SCAN_4PATH == the old MODE_HH4 (4 aggregation paths).
-    sgm::StereoSGM::Parameters params(/*P1=*/10, /*P2=*/120, /*uniqueness=*/0.95f,
-                                      /*subpixel=*/true, sgm::PathType::SCAN_4PATH);
+    // uniqueness 0.95 == OpenCV's "5" (% margin). subpixel ON => 16-bit output
+    // scaled x16 (matches the old CV_16S x16 path).
+    // Streak suppression: SCAN_8PATH (horizontal+vertical+oblique) instead of
+    // SCAN_4PATH cancels single-direction cost bleed, and P2=480 (was 120) makes
+    // the disparity jumps that form bright streaks expensive. P1 stays 10 (ratio
+    // 48 -- strong; raise P1 to ~24 or drop P2 toward 240 if over-smoothed).
+    sgm::StereoSGM::Parameters params(/*P1=*/10, /*P2=*/480, /*uniqueness=*/0.95f,
+                                      /*subpixel=*/true, sgm::PathType::SCAN_8PATH);
     sgm_ = std::make_unique<sgm::StereoSGM>(
         width_, height_, disp, /*input_depth_bits=*/8, /*output_depth_bits=*/16,
         /*src_pitch=*/(int)gRectL_.step, /*dst_pitch=*/(int)(gDisp16_.step / 2),
@@ -308,6 +318,17 @@ bool DepthPipeline::nextFrameNV12(DevMat& nv12Out) {
                       m2x_.ptr, m2x_.step, m2y_.ptr, m2y_.step, width_, height_);
         // libSGM: uint16 disparity, x16 subpixel, invalid = get_invalid_disparity().
         sgm_->execute(dptr(gRectL_.ptr), dptr(gRectR_.ptr), dptr(gDisp16_.ptr));
+        // Speckle removal: knock out small wrong-disparity blobs/streaks that pass
+        // the LR check (libSGM has no speckle filter). Host round-trip on the x16
+        // disparity -- 16U bit pattern == 16S, so we view it as CV_16S in place. The
+        // invalid sentinel uint16 65520 == int16 -16, so newVal = get_invalid_disparity()
+        // (-16) keeps the same sentinel that sgmDispToU8 already maps to black.
+        hDisp16_.create(height_, width_, CV_16SC1);
+        gDisp16_.download(hDisp16_.data, hDisp16_.step);
+        cv::filterSpeckles(hDisp16_, /*newVal=*/sgm_->get_invalid_disparity(),
+                           /*maxSpeckleSize=*/kSpeckleMaxSize,
+                           /*maxDiff=*/kSpeckleMaxDiff, speckleBuf_);
+        gDisp16_.upload(hDisp16_);
         gDisp8_.create(height_, width_, 1);
         // out = (disp16/16) * 255/maxDispRange_; invalid -> 0 (no-match black).
         sgmDispToU8(gDisp8_.ptr, gDisp8_.step, gDisp16_.ptr, gDisp16_.step,
