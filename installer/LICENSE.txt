@@ -1,0 +1,57 @@
+OAK RTSP Server - Third-Party Licenses
+======================================
+
+This installer bundles the following third-party components. Each is the
+property of its respective authors and is distributed under the license noted.
+
+
+1. FFmpeg (ffmpeg.exe)
+----------------------
+The bundled ffmpeg.exe is the "essentials" Windows build (FFmpeg 8.x) from
+gyan.dev, licensed under the GNU General Public License v3 (GPLv3).
+
+ffmpeg.exe runs as a SEPARATE PROCESS invoked by the servers; it is not linked
+into depth_server.exe / rgb_server.exe.
+
+As required by the GPL, the complete corresponding source code for this FFmpeg
+build is available from:
+    https://www.gyan.dev/ffmpeg/builds/      (build + source links)
+    https://git.ffmpeg.org/ffmpeg.git        (upstream source)
+The full GPLv3 text ships with the original build's LICENSE file and at
+    https://www.gnu.org/licenses/gpl-3.0.html
+
+
+2. OpenCV (opencv_world4130.dll)
+--------------------------------
+OpenCV 4.13, licensed under the Apache License 2.0.
+    https://github.com/opencv/opencv/blob/4.x/LICENSE
+
+
+3. DepthAI Core (depthai-core.dll, dynamic_calibration.dll)
+-----------------------------------------------------------
+Luxonis depthai-core v3.0.0, licensed under the MIT License.
+    https://github.com/luxonis/depthai-core/blob/main/LICENSE
+
+
+4. libusb (libusb-1.0.dll)
+--------------------------
+libusb 1.0.x, licensed under the GNU Lesser General Public License v2.1+.
+    https://github.com/libusb/libusb/blob/master/COPYING
+
+
+5. MediaMTX (mediamtx\mediamtx.exe)
+-----------------------------------
+MediaMTX, licensed under the MIT License (Copyright (c) 2019 aler9).
+The full license text ships at mediamtx\LICENSE.
+
+
+6. NVIDIA CUDA Runtime (cudart64_13.dll, npp*64_13.dll)
+-------------------------------------------------------
+NVIDIA CUDA runtime redistributable libraries, distributed under the NVIDIA
+CUDA Toolkit End User License Agreement (redistributable components).
+    https://docs.nvidia.com/cuda/eula/index.html
+
+
+The OAK RTSP Server application code itself (depth_server.exe, rgb_server.exe
+and sources) is part of the TwoZero project; see the project repository for its
+license.

@@ -10,8 +10,9 @@
 
 #include <windows.h>
 #include <cuda.h>
-#include <opencv2/core/cuda.hpp>
+#include <cuda_runtime.h>
 
+#include "cuda_dev.hpp"
 #include "depth_pipeline.hpp"
 #include "nvenc_encoder.hpp"
 #include "rtsp_output.hpp"
@@ -58,7 +59,9 @@ int main(int argc, char** argv) {
         std::cerr << "cuDevicePrimaryCtxRetain failed\n"; return 1;
     }
     cuCtxSetCurrent(ctx);
-    cv::cuda::setDevice(0);
+    // Bind the CUDA runtime API (used by the depth kernels / NPP / libSGM) to the
+    // same device-0 primary context we just made current.
+    cudaSetDevice(0);
 
     NvEncoder encoder;
     if (!encoder.init(ctx, W, H, FPS)) { std::cerr << "NVENC init failed\n"; return 1; }
@@ -222,7 +225,7 @@ int main(int argc, char** argv) {
 
     std::cout << "DEPTH server streaming (backend=" << backend << ") over RTSP. Control on :8080.\n";
 
-    cv::cuda::GpuMat nv12;
+    DevMat nv12;
     std::vector<uint8_t> nalus;
     const auto t0 = std::chrono::steady_clock::now();
     auto lastIdr = t0;

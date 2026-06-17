@@ -5,12 +5,13 @@
 #include <mutex>
 #include <string>
 #include <vector>
-#include <opencv2/core/cuda.hpp>
-#include <opencv2/cudastereo.hpp>
+#include <opencv2/core.hpp>
 #include <depthai/depthai.hpp>
+#include <libsgm.h>
+#include "cuda_dev.hpp"
 
 // Owns the OAK depth pipeline (mono CAM_B/CAM_C @60fps) and produces, per call,
-// an NV12 GpuMat whose luma is the grayscale-stretched disparity (closer =
+// an NV12 DevMat whose luma is the grayscale-stretched disparity (closer =
 // brighter, no-match = black) ready for NVENC. Keeps everything on the GPU.
 //
 // DEPTH-ONLY: this is the depth server. The color stream lives in a separate
@@ -19,7 +20,7 @@
 //
 // Three backends, selected at start():
 //   "stereo"     -> on-device StereoDepth (OAK hardware block matching)
-//   "sgbm"       -> host GPU SGBM: cuda undistort-rectify remap + cuda StereoSGM
+//   "sgbm"       -> host GPU SGBM: NPP undistort-rectify remap + libSGM StereoSGM
 //   "pointcloud" -> on-device StereoDepth + ImageAlign (depth aligned to CAM_A
 //                   color). Luma = metric depth normalized over a live [near,far]
 //                   window (closer = brighter). The SAME pipeline also H.264-encodes
@@ -59,8 +60,8 @@ public:
     bool setStereoExtended(bool e);
 
     // Blocks (1s timeout) for the next disparity frame and fills nv12Out
-    // (CV_8U, rows = H*3/2). Returns false on timeout/error.
-    bool nextFrameNV12(cv::cuda::GpuMat& nv12Out);
+    // (8U, rows = H*3/2). Returns false on timeout/error.
+    bool nextFrameNV12(DevMat& nv12Out);
 
     // ---- pointcloud backend only ----
 
@@ -112,10 +113,14 @@ public:
 
 private:
     void buildRectifyMaps();
-    // disp8: CV_8U HxW, brightness proportional to disparity, 0 = no match.
-    void stretchAndPackNV12(const cv::cuda::GpuMat& disp8, cv::cuda::GpuMat& nv12Out);
+    // (Re)create the libSGM matcher for `disp` disparities (128/256). Allocates
+    // the rectified-input / disparity-output scratch first so libSGM gets the
+    // real device pitches.
+    void buildSgm(int disp);
+    // disp8: 8U HxW, brightness proportional to disparity, 0 = no match.
+    void stretchAndPackNV12(const DevMat& disp8, DevMat& nv12Out);
     // gray8 -> NV12 (luma = gray8, chroma neutral 128).
-    void packNV12(const cv::cuda::GpuMat& gray8, cv::cuda::GpuMat& nv12Out);
+    void packNV12(const DevMat& gray8, DevMat& nv12Out);
 
     std::string backend_ = "stereo";
     int width_ = 1280, height_ = 800;
@@ -167,15 +172,15 @@ private:
     bool pcSparse_ = false;
     std::array<float, 16> pcMatrix_{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     double pcFx_ = 0, pcFy_ = 0, pcCx_ = 0, pcCy_ = 0;  // CAM_A @ width_ x height_
-    cv::cuda::GpuMat gDepth16_, gDepthMask_;            // pc render scratch
+    DevMat gDepth16_;                                    // pc render scratch (16U)
 
     // SGBM GPU state
-    cv::Ptr<cv::cuda::StereoSGM> sgm_;
-    cv::cuda::GpuMat m1x_, m1y_, m2x_, m2y_;         // rectify maps on GPU
+    std::unique_ptr<sgm::StereoSGM> sgm_;
+    DevMat m1x_, m1y_, m2x_, m2y_;         // rectify maps on GPU (32F)
 
     // Reusable GPU scratch
-    cv::cuda::GpuMat gUpL_, gUpR_, gRectL_, gRectR_, gDisp16_, gDispF_, gDisp8_;
-    cv::cuda::GpuMat gStretch_, gMask_, gHist_;
+    DevMat gStereoIn_;                     // stereo backend disparity upload (8U/16U)
+    DevMat gUpL_, gUpR_, gRectL_, gRectR_, gDisp16_, gDisp8_, gStretch_;
 
     // Temporal contrast stretch state
     bool haveEma_ = false;

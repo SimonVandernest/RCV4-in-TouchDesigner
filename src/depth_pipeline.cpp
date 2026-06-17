@@ -8,9 +8,8 @@
 #include <chrono>
 
 #include <opencv2/calib3d.hpp>
-#include <opencv2/cudaarithm.hpp>
-#include <opencv2/cudawarping.hpp>
-#include <opencv2/cudaimgproc.hpp>
+
+#include "depth_kernels.cuh"
 
 namespace {
 cv::Mat toMat3x3(const std::vector<std::vector<float>>& v) {
@@ -140,11 +139,7 @@ bool DepthPipeline::start(const std::string& backend, bool extended) {
         // numDisparities is the sgbm "max disparity" (128 standard / 256 extended);
         // both are libSGM-valid (multiples of 16, <=256). Can be swapped live in
         // nextFrameNV12 without a device reopen.
-        int numDisp = extended ? kNumDisparitiesExt : kNumDisparities;
-        sgbmBuiltDisp_ = numDisp;
-        maxDispRange_ = numDisp;
-        sgm_ = cv::cuda::createStereoSGM(0, numDisp, 10, 120, 5,
-                                         cv::cuda::StereoSGM::MODE_HH4);
+        buildSgm(extended ? kNumDisparitiesExt : kNumDisparities);
     }
 
     pipeline_->start();
@@ -225,7 +220,31 @@ void DepthPipeline::buildRectifyMaps() {
     m2x_.upload(m2x); m2y_.upload(m2y);
 }
 
-bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
+void DepthPipeline::buildSgm(int disp) {
+    // Allocate the rectified inputs (8U) + disparity output (16U) first so libSGM
+    // is built with the actual device pitches (it takes pitch in ELEMENTS).
+    gRectL_.create(height_, width_, 1);
+    gRectR_.create(height_, width_, 1);
+    gDisp16_.create(height_, width_, 2);
+    // P1=10, P2=120 measured best here. uniqueness 0.95 == OpenCV's "5" (% margin).
+    // subpixel ON => 16-bit output scaled x16 (matches the old CV_16S x16 path).
+    // SCAN_4PATH == the old MODE_HH4 (4 aggregation paths).
+    sgm::StereoSGM::Parameters params(/*P1=*/10, /*P2=*/120, /*uniqueness=*/0.95f,
+                                      /*subpixel=*/true, sgm::PathType::SCAN_4PATH);
+    sgm_ = std::make_unique<sgm::StereoSGM>(
+        width_, height_, disp, /*input_depth_bits=*/8, /*output_depth_bits=*/16,
+        /*src_pitch=*/(int)gRectL_.step, /*dst_pitch=*/(int)(gDisp16_.step / 2),
+        sgm::EXECUTE_INOUT_CUDA2CUDA, params);
+    sgbmBuiltDisp_ = disp;
+    maxDispRange_ = disp;
+}
+
+namespace {
+// CUdeviceptr -> raw device pointer for libSGM's execute().
+inline void* dptr(CUdeviceptr p) { return reinterpret_cast<void*>(static_cast<uintptr_t>(p)); }
+}  // namespace
+
+bool DepthPipeline::nextFrameNV12(DevMat& nv12Out) {
     if (backend_ == "pointcloud") {
         bool _to = false;
         auto df = alignedQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
@@ -239,13 +258,15 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
             ++pcSeq_;
         }
         gDepth16_.upload(dm);
+        gDisp8_.create(gDepth16_.rows, gDepth16_.cols, 1);
         // v = 255*(far-z)/(far-near): z<=near saturates white, z>=far black
         // (saturate_cast clamps both ends), invalid (z==0) masked to black.
         const double nearMm = pcNear_.load(), farMm = pcFar_.load();
         const double a = -255.0 / (farMm - nearMm);
-        gDepth16_.convertTo(gDisp8_, CV_8U, a, 255.0 * farMm / (farMm - nearMm));
-        cv::cuda::compare(gDepth16_, 0, gDepthMask_, cv::CMP_EQ);
-        gDisp8_.setTo(cv::Scalar(0), gDepthMask_);
+        scaleToU8(gDisp8_.ptr, gDisp8_.step, gDepth16_.ptr, gDepth16_.step, DType::U16,
+                  gDepth16_.cols, gDepth16_.rows, a, 255.0 * farMm / (farMm - nearMm));
+        zeroWhereRefIsZero(gDisp8_.ptr, gDisp8_.step, gDepth16_.ptr, gDepth16_.step,
+                           /*refElemSize=*/2, gDepth16_.cols, gDepth16_.rows);
         packNV12(gDisp8_, nv12Out);  // metric window, no disparity stretch
         return true;
     }
@@ -254,8 +275,8 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         auto disp = dispQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
         if (_to || !disp) return false;
         cv::Mat dm = imgToMat(disp);  // CV_8U or CV_16U disparity
-        cv::cuda::GpuMat g;
-        g.upload(dm);
+        gStereoIn_.upload(dm);
+        gDisp8_.create(gStereoIn_.rows, gStereoIn_.cols, 1);
         // Fold the live extended state into the divisor (render thread only writes
         // maxDispRange_; the device applies the runtime config within a few frames,
         // so a brief divisor/range mismatch is at most a momentary brightness step).
@@ -264,8 +285,10 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         // Fixed (non-adaptive) normalization: 255 == maxDispRange_ disparity, for
         // both 8-bit and 16-bit-subpixel disparity. Deterministic so the white-point
         // slider and extended toggle behave predictably (no per-frame auto-scaling
-        // fighting the manual control). convertTo handles CV_8U and CV_16U sources.
-        g.convertTo(gDisp8_, CV_8U, 255.0 / maxDispRange_);
+        // fighting the manual control). Handles 8-bit and 16-bit sources.
+        const DType st = (dm.type() == CV_16UC1) ? DType::U16 : DType::U8;
+        scaleToU8(gDisp8_.ptr, gDisp8_.step, gStereoIn_.ptr, gStereoIn_.step, st,
+                  gStereoIn_.cols, gStereoIn_.rows, 255.0 / maxDispRange_, 0.0);
     } else {
         bool _to = false;
         auto lf = leftQueue_->get<dai::ImgFrame>(std::chrono::milliseconds(1000), _to);
@@ -274,38 +297,36 @@ bool DepthPipeline::nextFrameNV12(cv::cuda::GpuMat& nv12Out) {
         if (_to || _to2 || !lf || !rf) return false;
         gUpL_.upload(imgToMat(lf));  // GRAY8 HxW
         gUpR_.upload(imgToMat(rf));
-        cv::cuda::remap(gUpL_, gRectL_, m1x_, m1y_, cv::INTER_LINEAR);
-        cv::cuda::remap(gUpR_, gRectR_, m2x_, m2y_, cv::INTER_LINEAR);
         // Live extended-range swap (control thread flips sgbmExtended_): recreate the
         // SGM with the new numDisparities + update the normalization divisor. Render
         // thread only -> no lock needed for sgm_/maxDispRange_.
         int wantDisp = sgbmExtended_.load() ? kNumDisparitiesExt : kNumDisparities;
-        if (wantDisp != sgbmBuiltDisp_) {
-            sgm_ = cv::cuda::createStereoSGM(0, wantDisp, 10, 120, 5,
-                                             cv::cuda::StereoSGM::MODE_HH4);
-            sgbmBuiltDisp_ = wantDisp;
-            maxDispRange_ = wantDisp;
-        }
-        sgm_->compute(gRectL_, gRectR_, gDisp16_);            // CV_16S, x16, neg=invalid
-        gDisp16_.convertTo(gDispF_, CV_32F, 1.0 / 16.0);      // float disparity
-        cv::cuda::threshold(gDispF_, gDispF_, 0.0, 0.0, cv::THRESH_TOZERO);  // neg -> 0
-        gDispF_.convertTo(gDisp8_, CV_8U, 255.0 / maxDispRange_);            // 255 == maxDispRange_
+        if (wantDisp != sgbmBuiltDisp_) buildSgm(wantDisp);
+        remapLinear8u(gRectL_.ptr, gRectL_.step, gUpL_.ptr, gUpL_.step,
+                      m1x_.ptr, m1x_.step, m1y_.ptr, m1y_.step, width_, height_);
+        remapLinear8u(gRectR_.ptr, gRectR_.step, gUpR_.ptr, gUpR_.step,
+                      m2x_.ptr, m2x_.step, m2y_.ptr, m2y_.step, width_, height_);
+        // libSGM: uint16 disparity, x16 subpixel, invalid = get_invalid_disparity().
+        sgm_->execute(dptr(gRectL_.ptr), dptr(gRectR_.ptr), dptr(gDisp16_.ptr));
+        gDisp8_.create(height_, width_, 1);
+        // out = (disp16/16) * 255/maxDispRange_; invalid -> 0 (no-match black).
+        sgmDispToU8(gDisp8_.ptr, gDisp8_.step, gDisp16_.ptr, gDisp16_.step,
+                    width_, height_, 255.0 / maxDispRange_,
+                    (uint16_t)sgm_->get_invalid_disparity());
     }
     stretchAndPackNV12(gDisp8_, nv12Out);
     return true;
 }
 
-void DepthPipeline::stretchAndPackNV12(const cv::cuda::GpuMat& disp8,
-                                       cv::cuda::GpuMat& nv12Out) {
+void DepthPipeline::stretchAndPackNV12(const DevMat& disp8, DevMat& nv12Out) {
     const int W = disp8.cols, H = disp8.rows;
+    gStretch_.create(H, W, 1);
 
     if (autoNorm_) {
         // Adaptive 2/98 percentile stretch over valid pixels via a 256-bin GPU
         // histogram; only the tiny histogram crosses to the host.
-        cv::cuda::histEven(disp8, gHist_, 256, 0, 256);
-        cv::Mat hist;
-        gHist_.download(hist);  // 1x256 CV_32S
-        const int* h = hist.ptr<int>(0);
+        int h[256] = {0};
+        histEven256(h, disp8.ptr, disp8.step, W, H);  // bins [0,256)
         long long total = 0;
         for (int i = 1; i < 256; ++i) total += h[i];  // bin 0 = no-match, excluded
 
@@ -329,27 +350,28 @@ void DepthPipeline::stretchAndPackNV12(const cv::cuda::GpuMat& disp8,
 
         // out = clamp((disp8 - lo) * 255/(hi-lo)) on the GPU.
         const double scale = 255.0 / (hi - lo);
-        disp8.convertTo(gStretch_, CV_8U, scale, -lo * scale);
+        scaleToU8(gStretch_.ptr, gStretch_.step, disp8.ptr, disp8.step, DType::U8,
+                  W, H, scale, -lo * scale);
     } else {
         // Manual white-point: disp8 is absolute (255 == maxDispRange_). The slider
         // frac in (0,1] sets where full white lands as a fraction of that range;
         // lower frac => brighter (near objects saturate sooner). saturate_cast clamps.
         const float frac = std::max(0.02f, std::min(1.0f, maxDispFrac_.load()));
         haveEma_ = false;  // drop stale EMA so re-enabling auto restarts cleanly
-        disp8.convertTo(gStretch_, CV_8U, 1.0 / frac);
+        scaleToU8(gStretch_.ptr, gStretch_.step, disp8.ptr, disp8.step, DType::U8,
+                  W, H, 1.0 / frac, 0.0);
     }
-    cv::cuda::compare(disp8, 0, gMask_, cv::CMP_EQ);  // no-match mask
-    gStretch_.setTo(cv::Scalar(0), gMask_);
+    // Zero no-match pixels (disp8 == 0) in the stretched output.
+    zeroWhereRefIsZero(gStretch_.ptr, gStretch_.step, disp8.ptr, disp8.step,
+                       /*refElemSize=*/1, W, H);
     packNV12(gStretch_, nv12Out);
 }
 
-void DepthPipeline::packNV12(const cv::cuda::GpuMat& gray8, cv::cuda::GpuMat& nv12Out) {
-    // Pack NV12: Y = gray, UV = neutral 128. Single GpuMat, rows=H*3/2.
+void DepthPipeline::packNV12(const DevMat& gray8, DevMat& nv12Out) {
+    // Pack NV12: Y = gray, UV = neutral 128. Single buffer, rows = H*3/2.
     const int W = gray8.cols, H = gray8.rows;
-    if (nv12Out.rows != H + H / 2 || nv12Out.cols != W || nv12Out.type() != CV_8U)
-        nv12Out.create(H + H / 2, W, CV_8U);
-    gray8.copyTo(nv12Out.rowRange(0, H));
-    nv12Out.rowRange(H, H + H / 2).setTo(cv::Scalar(128));
+    nv12Out.create(H + H / 2, W, 1);
+    ::packNV12(nv12Out.ptr, nv12Out.step, gray8.ptr, gray8.step, W, H);
 }
 
 bool DepthPipeline::nextColorEncoded(std::vector<uint8_t>& out) {
