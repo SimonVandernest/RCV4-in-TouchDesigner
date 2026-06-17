@@ -37,9 +37,13 @@ the current server, waits for the device to release, then launches the other).
 (`src/signaling_server.*` + `src/options.*` are unused leftovers; not compiled.)
 
 ## Prerequisites (one-time)
-1. **VS 2022 "Desktop development with C++"** workload + **C++ CMake tools** (provides `cl.exe`, `cmake`, `ninja`).
-2. **CUDA Toolkit 12.1** (already installed) — its `bin` must be on `PATH` at runtime (provides `cudart64_12.dll` + NPP `npp{c,ig,ist}64_12.dll` that depth_server links directly). nvcc compiles `src/depth_kernels.cu`.
-3. NVIDIA driver with NVENC (`nvEncodeAPI64.dll` in System32 — already present).
+1. **VS 2026 (v18) "Desktop development with C++"** workload + **C++ CMake tools** (provides `cl.exe`, bundled `cmake`/`ninja`).
+2. **CUDA Toolkit 13.2+** — required, NOT 12.x. VS 2026's STL (`cl 14.51`) hard-rejects
+   older nvcc (`yvals_core.h: error STL1002: expected CUDA 13.2 or newer`), so nvcc 12.x
+   cannot compile `src/depth_kernels.cu`/libSGM at all. nvcc 13.2 builds clean. NPP
+   runtime DLLs are the `*_13` set (`npp{c,ig,ist}64_13.dll` + `cudart64_13.dll`). cudart
+   is **statically** linked into the exe, but the NPP DLLs still pull `cudart64_13.dll`.
+3. NVIDIA driver new enough for the CUDA 13 runtime, with NVENC (`nvEncodeAPI64.dll` in System32).
 
 ## Bundled dependencies (already fetched into `third_party/`)
 - `depthai-core-win64/depthai-core-v3.6.1-win64/` — prebuilt depthai C++ (`lib/cmake/depthai`).
@@ -57,10 +61,15 @@ the current server, waits for the device to release, then launches the other).
 - `cpp-httplib/` — single-header HTTP server for the control API.
 
 ## Toolchain on this box
-Built with **Visual Studio 2026 (v18)** — `cl 14.51`, bundled `cmake 4.2`. The
-prebuilt OpenCV/depthai libs are VS2022 (v143) but MSVC keeps a stable ABI across
-2015–2022 and VS 2026 continues it, so a **Release** build links fine. The VS
-generator finds the toolset itself (no vcvars sourcing needed).
+Built with **Visual Studio 2026 (v18)** — `cl 14.51`, bundled `cmake 4.2` — and
+**CUDA 13.2** (`nvcc 13.2.51`). The prebuilt OpenCV/depthai libs are VS2022 (v143)
+but MSVC keeps a stable ABI across 2015–2022 and VS 2026 continues it, so a
+**Release** build links fine.
+
+CUDA must be selected explicitly on the VS generator with `-T cuda=<full path>` (see
+below). CUDA 13 installs its MSBuild integration under VS2026's `v180`
+BuildCustomizations; a bare `-T cuda=13.2` resolves to an empty `CudaToolkitDir` if
+`CUDA_PATH_V13_2` isn't in the shell env, so pass the full toolkit path.
 
 mbedTLS (TLS backend) is vendored: `third_party/mbedtls-3.6.2`, built/installed to
 `third_party/mbedtls-install` (CMakeLists adds it to CMAKE_PREFIX_PATH and sets
@@ -70,8 +79,10 @@ mbedTLS (TLS backend) is vendored: `third_party/mbedtls-3.6.2`, built/installed 
 ```bat
 cd oak-examples\streaming\rtsp-streaming-cpp
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64 ^
+  -T "cuda=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2" ^
   -Ddepthai_DIR=third_party/depthai-core-win64/depthai-core-v3.6.1-win64/lib/cmake/depthai ^
-  -DOpenCV_DIR=third_party/opencv413-sdk/x64/vc16/lib
+  -DOpenCV_DIR=third_party/opencv413-sdk/x64/vc16/lib ^
+  -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
 cmake --build build --config Release
 ```
 
@@ -103,21 +114,28 @@ beside the exe (or put their dirs on PATH):
   raw kernels. depthai v3.0.0 used OpenCV 4.11 / `opencv_world4110.dll`.)
 - `depthai-core.dll`, `dynamic_calibration.dll` (depthai bin) + `libusb-1.0.dll`
   (from libusb 1.0.27 VS2022/MS64 — depthai USB transport).
-- `datachannel.dll` (libdatachannel; mbedTLS/libsrtp/libjuice/usrsctp are static in it).
-  libSGM is statically linked — no runtime DLL.
-- CUDA 12.1 runtime: `cudart64_12.dll` + NPP `npp{c,ig,ist}64_12.dll` (remap +
-  histogram; depth_server links these directly now). cuBLAS/cuFFT/cuDNN are no longer
-  needed (they were only OpenCV-CUDA's deps).
+- libSGM and libdatachannel are statically linked — no runtime DLL for either.
+- CUDA 13 runtime: NPP `npp{c,ig,ist}64_13.dll` (remap + histogram) + `cudart64_13.dll`
+  (the NPP DLLs need it even though the exe static-links cudart). Found under the
+  toolkit's `bin\x64\`. cuBLAS/cuFFT/cuDNN are no longer needed (they were only
+  OpenCV-CUDA's deps).
 - System: `nvcuda.dll`, `nvcuvid.dll`, `nvEncodeAPI64.dll` (driver).
 
 ## Run the tests (OAK must be connected)
-```bat
-powershell -ExecutionPolicy Bypass -File test\run_tests.ps1
-```
-Boots the server, then `test\webrtc_test_client.py` (aiortc, in TouchDesigner_vEnv)
-connects like the TD whep module, decodes the H.264 depth track, and checks
-frames arrive + `/illumination` returns 200 — for both `stereo` and `sgbm`
-backends. Exit 0 = all pass. Verified: 60 frames @1280x800 each backend.
+> NOTE: `test\run_tests.ps1` is **stale** — it still references the old
+> `webrtc_streaming_cpp.exe` + an SRT pull and predates the RTSP rearchitecture; it
+> won't run as-is. Until it's rewritten, smoke-test manually: start
+> `third_party\mediamtx\mediamtx.exe`, run `build\Release\depth_server.exe <backend>`,
+> then pull frames with ffmpeg, e.g.
+> `ffmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/live -frames:v 20 -f null -`
+> (expect `Video: h264` and ~20 frames).
+
+**Verified (CUDA 13 / opencv_world4130-only build, OAK connected):** all three
+backends stream H.264 over RTSP — `stereo` and `sgbm` (libSGM) on `/live`, and
+`pointcloud` on `/live` + `/rgb`. `dumpbin /dependents depth_server.exe` confirms it
+imports `opencv_world4130.dll` (+ `nppig64_13`/`nppist64_13`) and **no
+`opencv_world4100.dll`**. (The `:8080` control endpoints couldn't be exercised when a
+local VLC web UI was squatting port 8080 — close it first.)
 
 ## Gotchas resolved (so this reproduces)
 1. **mbedTLS needs `MBEDTLS_SSL_DTLS_SRTP`** (off by default) — enabled in
@@ -131,3 +149,17 @@ backends. Exit 0 = all pass. Verified: 60 frames @1280x800 each backend.
    CMake forces an arch, pass the matching value.
 4. depthai's prebuilt config resolves nlohmann_json/libnop/XLink/xtensor from its
    own install root — that root is on CMAKE_PREFIX_PATH.
+5. **`/EHsc /bigobj` must be per-language**: applied to CUDA as bare flags, nvcc
+   treats `/EHsc` as an input file (`A single input file is required...`). CMakeLists
+   guards them with `$<COMPILE_LANGUAGE:CXX>` and forwards `-Xcompiler=/EHsc,/bigobj`
+   for CUDA.
+6. **CUDA 13 NPP is `_Ctx`-only**: the non-stream-context entry points
+   (`nppiRemap_8u_C1R`, `nppiHistogramEven*`) and `nppGetStreamContext()` were removed;
+   `depth_kernels.cu` uses the `*_Ctx` forms with a hand-built `NppStreamContext`, and
+   `nppiHistogramEvenGetBufferSize` now takes `size_t*`.
+7. **LNK4098 (LIBCMT vs MSVCRT)**: CUDA device-linking always pulls the static-CRT
+   `cudadevrt.lib`; `depth_server` links `/NODEFAULTLIB:LIBCMT` to silence the (benign)
+   conflict.
+8. **opencv413-sdk include layout**: point at the dir whose `opencv2/` holds the real
+   module headers (`core.hpp`, `calib3d.hpp`), not a shallow folder containing only
+   `opencv.hpp` — extraction can double-nest `include/include/opencv2`.

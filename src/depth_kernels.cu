@@ -125,6 +125,37 @@ void packNV12(CUdeviceptr nv12, size_t nvStep,
     cuMemsetD2D8(uv, nvStep, 128, (size_t)width, (size_t)(height / 2));
 }
 
+namespace {
+// CUDA 13 removed the non-stream-context NPP entry points (the bare
+// nppiRemap_8u_C1R / nppiHistogramEven_8u_C1R); only the *_Ctx forms remain, and
+// nppGetStreamContext() is gone too. Build the context once from the current device
+// (default stream 0). Render thread only.
+const NppStreamContext& nppCtx() {
+    static NppStreamContext ctx{};
+    static bool init = false;
+    if (!init) {
+        ctx.hStream = 0;  // default stream
+        cudaGetDevice(&ctx.nCudaDeviceId);
+        cudaDeviceGetAttribute(&ctx.nMultiProcessorCount,
+                               cudaDevAttrMultiProcessorCount, ctx.nCudaDeviceId);
+        cudaDeviceGetAttribute(&ctx.nMaxThreadsPerMultiProcessor,
+                               cudaDevAttrMaxThreadsPerMultiProcessor, ctx.nCudaDeviceId);
+        cudaDeviceGetAttribute(&ctx.nMaxThreadsPerBlock,
+                               cudaDevAttrMaxThreadsPerBlock, ctx.nCudaDeviceId);
+        int shmem = 0;
+        cudaDeviceGetAttribute(&shmem, cudaDevAttrMaxSharedMemoryPerBlock, ctx.nCudaDeviceId);
+        ctx.nSharedMemPerBlock = (size_t)shmem;
+        cudaDeviceGetAttribute(&ctx.nCudaDevAttrComputeCapabilityMajor,
+                               cudaDevAttrComputeCapabilityMajor, ctx.nCudaDeviceId);
+        cudaDeviceGetAttribute(&ctx.nCudaDevAttrComputeCapabilityMinor,
+                               cudaDevAttrComputeCapabilityMinor, ctx.nCudaDeviceId);
+        ctx.nStreamFlags = 0;
+        init = true;
+    }
+    return ctx;
+}
+}  // namespace
+
 void remapLinear8u(CUdeviceptr dst, size_t dstStep,
                    CUdeviceptr src, size_t srcStep,
                    CUdeviceptr mapx, size_t mapxStep,
@@ -132,11 +163,11 @@ void remapLinear8u(CUdeviceptr dst, size_t dstStep,
                    int width, int height) {
     const NppiSize size{width, height};
     const NppiRect roi{0, 0, width, height};
-    const NppStatus st = nppiRemap_8u_C1R(
+    const NppStatus st = nppiRemap_8u_C1R_Ctx(
         devptr<const Npp8u*>(src), size, (int)srcStep, roi,
         devptr<const Npp32f*>(mapx), (int)mapxStep,
         devptr<const Npp32f*>(mapy), (int)mapyStep,
-        devptr<Npp8u*>(dst), (int)dstStep, size, NPPI_INTER_LINEAR);
+        devptr<Npp8u*>(dst), (int)dstStep, size, NPPI_INTER_LINEAR, nppCtx());
     if (st != NPP_SUCCESS) std::fprintf(stderr, "nppiRemap_8u_C1R error %d\n", (int)st);
 }
 
@@ -150,23 +181,23 @@ bool histEven256(int hostOut[256],
     // Persistent device scratch + histogram buffer (render thread only; fixed
     // ROI in this app, but re-sized defensively if it ever grows).
     static CUdeviceptr sScratch = 0;
-    static int sScratchBytes = 0;
+    static size_t sScratchBytes = 0;
     static CUdeviceptr sHist = 0;  // 256 ints on device
 
-    int needBytes = 0;
-    if (nppiHistogramEvenGetBufferSize_8u_C1R(roi, kLevels, &needBytes) != NPP_SUCCESS)
+    size_t needBytes = 0;  // CUDA 13: NPP buffer-size param is size_t* (was int*)
+    if (nppiHistogramEvenGetBufferSize_8u_C1R_Ctx(roi, kLevels, &needBytes, nppCtx()) != NPP_SUCCESS)
         return false;
     if (needBytes > sScratchBytes) {
         if (sScratch) cuMemFree(sScratch);
-        if (cuMemAlloc(&sScratch, (size_t)needBytes) != CUDA_SUCCESS) return false;
+        if (cuMemAlloc(&sScratch, needBytes) != CUDA_SUCCESS) return false;
         sScratchBytes = needBytes;
     }
     if (!sHist && cuMemAlloc(&sHist, 256 * sizeof(Npp32s)) != CUDA_SUCCESS) return false;
 
-    const NppStatus st = nppiHistogramEven_8u_C1R(
+    const NppStatus st = nppiHistogramEven_8u_C1R_Ctx(
         devptr<const Npp8u*>(src8u), (int)srcStep, roi,
         devptr<Npp32s*>(sHist), kLevels, /*nLowerLevel=*/0, /*nUpperLevel=*/256,
-        devptr<Npp8u*>(sScratch));
+        devptr<Npp8u*>(sScratch), nppCtx());
     if (st != NPP_SUCCESS) { std::fprintf(stderr, "nppiHistogramEven error %d\n", (int)st); return false; }
 
     if (cuMemcpyDtoH(hostOut, sHist, 256 * sizeof(int)) != CUDA_SUCCESS) return false;

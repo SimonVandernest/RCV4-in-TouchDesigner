@@ -13,7 +13,14 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 if(MSVC)
-    add_compile_options(/EHsc /bigobj)
+    # /EHsc /bigobj for C++ TUs. For CUDA (.cu) the SAME MSVC flags must be forwarded
+    # to the host compiler via -Xcompiler -- nvcc treats a bare /EHsc as an input file
+    # ("A single input file is required..."), which broke libSGM + depth_kernels.cu.
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/bigobj>
+    )
     add_definitions(-DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00)
 endif()
 
@@ -113,5 +120,11 @@ target_link_libraries(depth_server PRIVATE
     CUDA::nppig
     CUDA::nppist
 )
+# CUDA device-linking always pulls the static-CRT cudadevrt.lib (/MT), which warns
+# LNK4098 against our /MD CRT. The static symbols resolve fine against MSVCRT; drop
+# LIBCMT so the (benign) conflict warning goes away.
+if(MSVC)
+    target_link_options(depth_server PRIVATE /NODEFAULTLIB:LIBCMT)
+endif()
 
 # Runtime DLLs (depthai + OpenCV + CUDA) must be beside the exes (build/Release).
