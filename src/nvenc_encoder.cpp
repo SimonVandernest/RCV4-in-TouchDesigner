@@ -107,16 +107,16 @@ bool NvEncoder::init(CUcontext ctx, int width, int height, int fps, int bitrateK
     return true;
 }
 
-bool NvEncoder::encode(const cv::cuda::GpuMat& nv12, bool forceIdr, int64_t tsMicros,
+bool NvEncoder::encode(const DevMat& nv12, bool forceIdr, int64_t tsMicros,
                        std::vector<uint8_t>& out) {
     if (!enc_) return false;
     auto* fl = FL(fnListRaw_);
     CtxGuard g(ctx_);
 
-    // Copy the colorized NV12 GpuMat into our registered input buffer (D2D).
+    // Copy the colorized NV12 buffer into our registered input buffer (D2D).
     CUDA_MEMCPY2D cp{};
     cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.srcDevice = (CUdeviceptr)nv12.cudaPtr();
+    cp.srcDevice = nv12.ptr;
     cp.srcPitch = nv12.step;
     cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
     cp.dstDevice = inputPtr_;

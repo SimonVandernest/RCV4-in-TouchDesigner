@@ -2,10 +2,10 @@
 #include <cstdint>
 #include <vector>
 #include <cuda.h>
-#include <opencv2/core/cuda.hpp>
+#include "cuda_dev.hpp"
 
 // Minimal NVENC H.264 encoder tuned for ultra-low latency, fed from a CUDA NV12
-// GpuMat. Output is Annex-B (start-code separated) NAL units, which the
+// DevMat. Output is Annex-B (start-code separated) NAL units, which the
 // libdatachannel H264RtpPacketizer parses with NalUnit::Separator::StartSequence.
 //
 // Low-latency config: ULTRA_LOW_LATENCY tuning, CBR, no B-frames
@@ -16,13 +16,13 @@ public:
     NvEncoder() = default;
     ~NvEncoder() { destroy(); }
 
-    // ctx must be the CUDA context OpenCV uses (the device primary context), so
-    // the GpuMat memory is valid for NVENC. fps used for rate control only.
+    // ctx must be the device primary context the pipeline allocates on, so the
+    // DevMat memory is valid for NVENC. fps used for rate control only.
     bool init(CUcontext ctx, int width, int height, int fps, int bitrateKbps = 8000);
 
     // Encode one NV12 frame (rows = H*3/2). forceIdr emits a keyframe.
     // tsMicros is the presentation timestamp in microseconds.
-    bool encode(const cv::cuda::GpuMat& nv12, bool forceIdr, int64_t tsMicros,
+    bool encode(const DevMat& nv12, bool forceIdr, int64_t tsMicros,
                 std::vector<uint8_t>& out);
 
     void destroy();
